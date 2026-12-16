@@ -12,6 +12,13 @@ import androidx.compose.animation.fadeOut
 import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.lazy.grid.itemsIndexed
+import com.auralis.player.ui.theme.Motion
+import com.auralis.player.ui.theme.pressScale
+import com.auralis.player.ui.theme.rememberEntranceTracker
+import com.auralis.player.ui.theme.staggeredEntrance
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.BoxWithConstraints
 import androidx.compose.foundation.layout.Column
@@ -49,6 +56,12 @@ import androidx.compose.material3.TextFieldDefaults
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.auralis.player.domain.model.CollectionCounts
+import com.auralis.player.domain.model.CollectionKind
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -91,10 +104,16 @@ fun PlaylistsScreen(
     val model: MusicScreensViewModel = hiltViewModel()
     val context = LocalContext.current
     val playlists by model.playlists.collectAsState(initial = emptyList())
-    // The three automatic playlists read the library directly (every track, no copies) and re-emit on every like or play.
-    val liked by model.favoriteSongsAll.collectAsState(initial = emptyList())
-    val recentlyPlayed by model.recentlyPlayedAll.collectAsState(initial = emptyList())
-    val mostPlayed by model.mostPlayedAll.collectAsState(initial = emptyList())
+    // Only counts are read here; a collection's songs are loaded when it is opened or one of its actions runs.
+    val counts by model.collectionCounts.collectAsStateWithLifecycle(initialValue = CollectionCounts())
+    val scope = rememberCoroutineScope()
+    suspend fun songsOf(collection: SmartCollection): List<Song> = model.collectionSongs(
+        when (collection) {
+            SmartCollection.FAVORITES -> CollectionKind.FAVORITES
+            SmartCollection.RECENTLY_PLAYED -> CollectionKind.RECENTLY_PLAYED
+            SmartCollection.MOST_PLAYED -> CollectionKind.MOST_PLAYED
+        },
+    )
     // Stored in DataStore, so the choice stays while moving around the app and across restarts.
     val sortMode by model.playlistLibrarySort.collectAsState(initial = PlaylistLibrarySort.RECENTS)
 
@@ -106,6 +125,7 @@ fun PlaylistsScreen(
     var query by rememberSaveable { mutableStateOf("") }
 
     val gridState = rememberLazyGridState()
+    val entrance = rememberEntranceTracker()
     ScrollResetEffect(Destination.Playlists.route) { gridState.scrollToItem(0) }
 
     val needle = query.trim()
@@ -116,9 +136,9 @@ fun PlaylistsScreen(
     val recentTitle = stringResource(SmartCollection.RECENTLY_PLAYED.titleRes)
     val mostTitle = stringResource(SmartCollection.MOST_PLAYED.titleRes)
     val collections = buildList {
-        if (matches(likedTitle)) add(LibraryCollection(SmartCollection.FAVORITES, likedTitle, liked))
-        if (matches(recentTitle)) add(LibraryCollection(SmartCollection.RECENTLY_PLAYED, recentTitle, recentlyPlayed))
-        if (matches(mostTitle)) add(LibraryCollection(SmartCollection.MOST_PLAYED, mostTitle, mostPlayed))
+        if (matches(likedTitle)) add(LibraryCollection(SmartCollection.FAVORITES, likedTitle, counts.favorites))
+        if (matches(recentTitle)) add(LibraryCollection(SmartCollection.RECENTLY_PLAYED, recentTitle, counts.recentlyPlayed))
+        if (matches(mostTitle)) add(LibraryCollection(SmartCollection.MOST_PLAYED, mostTitle, counts.mostPlayed))
     }
 
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -168,25 +188,29 @@ fun PlaylistsScreen(
                 bottom = 24.dp + bottomInset,
             ),
         ) {
-            items(collections, key = { it.collection.key }) { collection ->
-                val songs = collection.songs
+            itemsIndexed(collections, key = { _, it -> it.collection.key }) { index, collection ->
+                val count = collection.count
                 val menu = buildList {
-                    if (songs.isNotEmpty()) {
-                        add(RowMenuItem("Play", { model.play(songs) }))
-                        add(RowMenuItem("Shuffle", { model.shuffle(songs) }))
-                        add(RowMenuItem("Play Next", { model.playAllNext(songs); toast("Playing ${songs.size} songs next") }))
-                        add(RowMenuItem("Add to Queue", { model.addAllToQueue(songs); toast("Added ${songs.size} songs to the queue") }))
+                    if (count > 0) {
+                        val kind = collection.collection
+                        add(RowMenuItem("Play", { scope.launch { model.play(songsOf(kind)) } }))
+                        add(RowMenuItem("Shuffle", { scope.launch { model.shuffle(songsOf(kind)) } }))
+                        add(RowMenuItem("Play Next", { scope.launch { val s = songsOf(kind); model.playAllNext(s); toast("Playing ${s.size} songs next") } }))
+                        add(RowMenuItem("Add to Queue", { scope.launch { val s = songsOf(kind); model.addAllToQueue(s); toast("Added ${s.size} songs to the queue") } }))
                     }
                 }
                 LibraryEntry(
                     cover = { size -> CollectionCover(collection.collection.icon, size) },
                     title = collection.title,
-                    subtitle = "Collection · " + stringResource(R.string.playlists_song_count, songs.size),
+                    subtitle = "Collection · " + stringResource(R.string.playlists_song_count, count),
                     grid = gridView,
                     clickLabel = "Open ${collection.title}",
                     onClick = { onOpenCollection(collection.collection) },
                     menu = menu,
                     menuLabel = "${collection.title} actions",
+                    modifier = Modifier
+                        .animateItem(fadeInSpec = null)
+                        .staggeredEntrance(entrance, "collection_${collection.collection.key}", index),
                 )
             }
             if (playlists.isEmpty() && needle.isEmpty()) {
@@ -218,7 +242,7 @@ fun PlaylistsScreen(
                         modifier = Modifier.padding(start = if (gridView) 8.dp else 16.dp, end = 16.dp, top = 10.dp, bottom = 4.dp),
                     )
                 }
-                items(visible, key = { it.id }) { playlist ->
+                itemsIndexed(visible, key = { _, it -> it.id }) { index, playlist ->
                     val hasSongs = playlist.songCount > 0
                     val menu = buildList {
                         if (hasSongs) {
@@ -239,6 +263,9 @@ fun PlaylistsScreen(
                         onClick = { onOpenPlaylist(playlist.id) },
                         menu = menu,
                         menuLabel = "${playlist.name} actions",
+                        modifier = Modifier
+                            .animateItem(fadeInSpec = null)
+                            .staggeredEntrance(entrance, "playlist_${playlist.id}", collections.size + index),
                     )
                 }
             }
@@ -270,8 +297,8 @@ fun PlaylistsScreen(
     }
 }
 
-/** A built-in collection shown above the user's playlists. [songs] is what Play, Shuffle and the queue actions use. */
-private class LibraryCollection(val collection: SmartCollection, val title: String, val songs: List<Song>)
+/** A built-in collection shown above the user's playlists; [count] comes from a COUNT query. */
+private class LibraryCollection(val collection: SmartCollection, val title: String, val count: Int)
 
 private val SORT_SEGMENT_WIDTH = 84.dp
 
@@ -336,14 +363,17 @@ private fun LibraryEntry(
     onClick: () -> Unit,
     menu: List<RowMenuItem>,
     menuLabel: String,
+    modifier: Modifier = Modifier,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
     if (grid) {
         Column(
-            Modifier
+            modifier
+                .pressScale(interaction)
                 .padding(4.dp)
                 .clip(RoundedCornerShape(14.dp))
-                .clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
+                .clickable(interactionSource = interaction, indication = LocalIndication.current, onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
                 .padding(8.dp),
         ) {
             BoxWithConstraints(Modifier.fillMaxWidth()) { cover(maxWidth) }
@@ -358,9 +388,10 @@ private fun LibraryEntry(
         }
     } else {
         Row(
-            Modifier
+            modifier
                 .fillMaxWidth()
-                .clickable(onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
+                .pressScale(interaction, Motion.RowPressedScale)
+                .clickable(interactionSource = interaction, indication = LocalIndication.current, onClickLabel = clickLabel, role = Role.Button, onClick = onClick)
                 .padding(start = 16.dp, end = 6.dp, top = 8.dp, bottom = 8.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {

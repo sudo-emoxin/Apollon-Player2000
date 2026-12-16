@@ -117,6 +117,8 @@ import com.auralis.player.ui.components.ScreenHeader
 import com.auralis.player.ui.navigation.Destination
 import com.auralis.player.ui.navigation.ScrollResetEffect
 import com.auralis.player.ui.screens.MusicScreensViewModel
+import com.auralis.player.ui.theme.rememberEntranceTracker
+import com.auralis.player.ui.theme.staggeredEntrance
 import kotlin.math.roundToInt
 
 /** The selection dialogs of the Settings page; at most one is open at a time. */
@@ -178,6 +180,7 @@ fun SettingsScreen(onOpenEqualizer: () -> Unit, bottomInset: Dp = 0.dp) {
         }
     }
     val listState = rememberLazyListState()
+    val entrance = rememberEntranceTracker()
     ScrollResetEffect(Destination.Settings.route) { listState.scrollToItem(0) }
 
     fun closeSearch() {
@@ -473,25 +476,25 @@ fun SettingsScreen(onOpenEqualizer: () -> Unit, bottomInset: Dp = 0.dp) {
                 }
             }
             if (appearanceRows.isNotEmpty()) item {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.staggeredEntrance(entrance, "settings_appearance", 0).padding(horizontal = 16.dp)) {
                     SettingsSectionLabel("Appearance")
                     SettingsCard(appearanceRows)
                 }
             }
             if (playbackRows.isNotEmpty()) item {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.staggeredEntrance(entrance, "settings_playback", 1).padding(horizontal = 16.dp)) {
                     SettingsSectionLabel("Playback")
                     SettingsCard(playbackRows)
                 }
             }
             if (libraryRows.isNotEmpty()) item {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.staggeredEntrance(entrance, "settings_library", 2).padding(horizontal = 16.dp)) {
                     SettingsSectionLabel("Music Library")
                     SettingsCard(libraryRows)
                 }
             }
             if (preferenceRows.isNotEmpty()) item {
-                Column(Modifier.padding(horizontal = 16.dp)) {
+                Column(Modifier.staggeredEntrance(entrance, "settings_preferences", 3).padding(horizontal = 16.dp)) {
                     SettingsSectionLabel("Library preferences")
                     SettingsCard(preferenceRows)
                     Text(
@@ -503,7 +506,7 @@ fun SettingsScreen(onOpenEqualizer: () -> Unit, bottomInset: Dp = 0.dp) {
                 }
             }
             if (notificationRows.isNotEmpty()) item {
-                Column(Modifier.padding(start = 16.dp, end = 16.dp, top = 24.dp)) {
+                Column(Modifier.staggeredEntrance(entrance, "settings_notifications", 4).padding(start = 16.dp, end = 16.dp, top = 24.dp)) {
                     SettingsCard(notificationRows)
                 }
             }

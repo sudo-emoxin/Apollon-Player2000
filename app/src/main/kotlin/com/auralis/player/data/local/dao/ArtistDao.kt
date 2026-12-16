@@ -37,10 +37,6 @@ interface ArtistDao {
     @Query("$ALBUM_ARTIST_SELECT ORDER BY artists.sortName ASC")
     fun observeAll(): Flow<List<ArtistEntity>>
 
-    /** [query] must have LIKE wildcards pre-escaped with a backslash. */
-    @Query("$ALBUM_ARTIST_SELECT AND artists.name LIKE '%' || :query || '%' ESCAPE '\\' ORDER BY artists.sortName ASC LIMIT 50")
-    fun search(query: String): Flow<List<ArtistEntity>>
-
     @Query(
         """
         SELECT COUNT(*) FROM artists

@@ -10,7 +10,9 @@ import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.hoverable
+import androidx.compose.foundation.interaction.HoverInteraction
 import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.foundation.interaction.PressInteraction
 import androidx.compose.foundation.interaction.collectIsHoveredAsState
 import androidx.compose.foundation.interaction.collectIsPressedAsState
 import androidx.compose.foundation.layout.Arrangement
@@ -454,8 +456,25 @@ fun GlassIconButton(
 ) {
     val ink = MaterialTheme.colorScheme.onSurface
     val interaction = remember { MutableInteractionSource() }
-    val pressed by interaction.collectIsPressedAsState()
-    val hovered by interaction.collectIsHoveredAsState()
+    // Press and hover are tracked by ONE collector (collectIsPressedAsState + collectIsHoveredAsState started two per
+    // button, and every song row has two of these buttons).
+    var pressed by remember { mutableStateOf(false) }
+    var hovered by remember { mutableStateOf(false) }
+    LaunchedEffect(interaction) {
+        val presses = ArrayList<PressInteraction.Press>()
+        val hovers = ArrayList<HoverInteraction.Enter>()
+        interaction.interactions.collect { event ->
+            when (event) {
+                is PressInteraction.Press -> presses.add(event)
+                is PressInteraction.Release -> presses.remove(event.press)
+                is PressInteraction.Cancel -> presses.remove(event.press)
+                is HoverInteraction.Enter -> hovers.add(event)
+                is HoverInteraction.Exit -> hovers.remove(event.enter)
+            }
+            pressed = presses.isNotEmpty()
+            hovered = hovers.isNotEmpty()
+        }
+    }
     val disc by animateColorAsState(
         when {
             pressed -> ink.copy(alpha = 0.18f)

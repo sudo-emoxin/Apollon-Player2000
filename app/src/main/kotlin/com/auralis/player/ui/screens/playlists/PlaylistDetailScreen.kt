@@ -101,6 +101,8 @@ import com.auralis.player.ui.screens.MenuSongRow
 import com.auralis.player.ui.screens.MusicScreensViewModel
 import com.auralis.player.ui.screens.PlaylistTarget
 import com.auralis.player.ui.screens.PlaylistTargetDialog
+import com.auralis.player.ui.theme.appearOnEnter
+import com.auralis.player.ui.theme.popInOnEnter
 import kotlinx.coroutines.flow.collectLatest
 
 /** Index of the first track row in the page's LazyColumn: the header and the controls come before it. */
@@ -339,6 +341,7 @@ fun PlaylistDetailScreen(
                 playlistSongIds = inPlaylist,
                 onAdd = { song -> model.addSongToPlaylist(song.id) },
                 onClose = { showAddSongs = false },
+                bottomInset = bottomInset,
             )
         }
     }
@@ -424,7 +427,7 @@ internal fun PlaylistHeader(
             verticalAlignment = Alignment.Bottom,
             horizontalArrangement = Arrangement.spacedBy(24.dp),
         ) {
-            cover(200)
+            Box(Modifier.popInOnEnter()) { cover(200) }
             Column(Modifier.weight(1f)) {
                 Text(meta, style = MaterialTheme.typography.labelLarge, color = scheme.onSurfaceVariant)
                 Spacer(Modifier.height(6.dp))
@@ -444,7 +447,7 @@ internal fun PlaylistHeader(
             Modifier.fillMaxWidth().padding(start = 24.dp, end = 24.dp, top = 64.dp, bottom = 20.dp),
             horizontalAlignment = Alignment.CenterHorizontally,
         ) {
-            cover(210)
+            Box(Modifier.popInOnEnter()) { cover(210) }
             Spacer(Modifier.height(18.dp))
             Text(
                 name,
@@ -595,7 +598,7 @@ internal fun PlaylistFindField(
 
 @Composable
 private fun EmptyPlaylist(onAddSongs: () -> Unit) {
-    Column(Modifier.fillMaxWidth().padding(horizontal = 32.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+    Column(Modifier.fillMaxWidth().appearOnEnter().padding(horizontal = 32.dp, vertical = 40.dp), horizontalAlignment = Alignment.CenterHorizontally) {
         Text("Let's find something for your playlist", style = MaterialTheme.typography.titleMedium, textAlign = TextAlign.Center)
         Spacer(Modifier.height(6.dp))
         Text(

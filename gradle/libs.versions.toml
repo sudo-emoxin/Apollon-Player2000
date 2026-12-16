@@ -2,7 +2,7 @@
 junit = "4.13.2"
 
 # --- Build tooling -----------------------------------------------------
-# AGP / Gradle come from this project's own wrapper (AGP 9.4.1, Gradle 9.8).
+# AGP / Gradle come from this project's own wrapper (AGP 9.4.1, Gradle 9.9.2).
 # AGP 9 has built-in Kotlin, so there is NO org.jetbrains.kotlin.android plugin.
 agp = "9.4.1"
 # Kotlin is pinned to 2.3.21 on purpose: KSP (needed by Room and Hilt) has no
@@ -20,6 +20,8 @@ lifecycle = "2.11.0"
 coreKtx = "1.19.1"
 appcompat = "1.8.0"
 dataStore = "1.2.1"
+
+paging = "3.5.1"
 
 # --- Database / DI -------------------------------------------------------
 room = "2.8.5"
@@ -42,6 +44,7 @@ junit = { group = "junit", name = "junit", version.ref = "junit" }
 androidx-core-ktx = { group = "androidx.core", name = "core-ktx", version.ref = "coreKtx" }
 androidx-appcompat = { group = "androidx.appcompat", name = "appcompat", version.ref = "appcompat" }
 androidx-lifecycle-runtime-ktx = { group = "androidx.lifecycle", name = "lifecycle-runtime-ktx", version.ref = "lifecycle" }
+androidx-lifecycle-runtime-compose = { group = "androidx.lifecycle", name = "lifecycle-runtime-compose", version.ref = "lifecycle" }
 androidx-lifecycle-viewmodel-compose = { group = "androidx.lifecycle", name = "lifecycle-viewmodel-compose", version.ref = "lifecycle" }
 androidx-activity-compose = { group = "androidx.activity", name = "activity-compose", version.ref = "activityCompose" }
 
@@ -59,6 +62,8 @@ androidx-navigation-compose = { group = "androidx.navigation", name = "navigatio
 androidx-room-runtime = { group = "androidx.room", name = "room-runtime", version.ref = "room" }
 androidx-room-ktx = { group = "androidx.room", name = "room-ktx", version.ref = "room" }
 androidx-room-compiler = { group = "androidx.room", name = "room-compiler", version.ref = "room" }
+androidx-room-paging = { group = "androidx.room", name = "room-paging", version.ref = "room" }
+androidx-paging-compose = { group = "androidx.paging", name = "paging-compose", version.ref = "paging" }
 
 androidx-datastore-preferences = { group = "androidx.datastore", name = "datastore-preferences", version.ref = "dataStore" }
 

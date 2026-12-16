@@ -14,6 +14,7 @@ import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.offset
+import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -30,6 +31,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.semantics.CustomAccessibilityAction
 import androidx.compose.ui.semantics.contentDescription
@@ -45,8 +47,12 @@ import com.auralis.player.R
 /** Width of the index strip; lists reserve this much space at their end so rows never sit under it. */
 val AlphabetIndexWidth = 28.dp
 
-private val MinLetterHeight = 14.dp
-private val MaxLetterHeight = 20.dp
+/** Wider than the drawn strip so a tap does not have to land on the glyph. */
+private val IndexTouchWidth = 40.dp
+private val IndexReservedWidth = 32.dp
+private val IndexTouchSlop = 12.dp
+
+private val MaxLetterHeight = 22.dp
 
 /**
  * A list with the A-Z index along its end edge (the right edge in left-to-right layouts).
@@ -55,6 +61,9 @@ private val MaxLetterHeight = 20.dp
  *
  * [firstVisibleItem] is read to highlight the letter of the item at the top of the list;
  * [onJump] scrolls the list to a position (animated for a plain tap, instant while dragging).
+ *
+ * The list may run behind the floating bottom panels: [bottomInset] (their height) keeps the strip
+ * itself above them, centred in the visible area, while the list pads its own end with the same value.
  */
 @Composable
 fun IndexedListBox(
@@ -62,18 +71,27 @@ fun IndexedListBox(
     firstVisibleItem: () -> Int,
     onJump: (position: Int, animate: Boolean) -> Unit,
     modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
+    canScrollForward: () -> Boolean = { true },
+    itemsPerRow: () -> Int = { 1 },
     content: @Composable (endPadding: Dp) -> Unit,
 ) {
     Box(modifier.fillMaxSize()) {
-        content(if (index != null) AlphabetIndexWidth else 0.dp)
+        content(if (index != null) IndexReservedWidth else 0.dp)
         if (index != null) {
             val latestFirstVisible by rememberUpdatedState(firstVisibleItem)
-            val activeLetter by remember(index) { derivedStateOf { index.letterAt(latestFirstVisible()) } }
+            var jumped by remember(index) { mutableStateOf<Int?>(null) }
+            val activeLetter by remember(index) {
+                derivedStateOf { index.activeLetter(latestFirstVisible(), jumped, itemsPerRow(), !canScrollForward()) }
+            }
             AlphabetIndexBar(
                 index = index,
                 activeLetter = activeLetter,
-                onJump = onJump,
-                modifier = Modifier.align(Alignment.CenterEnd),
+                onJump = { position, animate ->
+                    jumped = position
+                    onJump(position, animate)
+                },
+                modifier = Modifier.align(Alignment.CenterEnd).padding(bottom = bottomInset),
             )
         }
     }
@@ -92,11 +110,12 @@ fun AlphabetIndexBar(
     onJump: (position: Int, animate: Boolean) -> Unit,
     modifier: Modifier = Modifier,
 ) {
-    BoxWithConstraints(modifier.fillMaxHeight().width(AlphabetIndexWidth), contentAlignment = Alignment.Center) {
-        val groups = remember(maxHeight) { indexGroups((maxHeight / MinLetterHeight).toInt()) }
-        if (groups.isEmpty()) return@BoxWithConstraints
-
+    BoxWithConstraints(modifier.fillMaxHeight().width(IndexTouchWidth), contentAlignment = Alignment.CenterEnd) {
+        // Always one row per letter: merged rows made some letters impossible to choose on short screens.
+        val groups = remember { IndexLetters.map { listOf(it) } }
         val rowHeight = minOf(maxHeight / groups.size, MaxLetterHeight)
+        val labelSize = with(LocalDensity.current) { minOf(rowHeight * 0.85f, 12.dp).toSp() }
+        val labelStep = if (rowHeight < 9.dp) 2 else 1
         val barHeight = rowHeight * groups.size
         val latestJump by rememberUpdatedState(onJump)
 
@@ -108,36 +127,33 @@ fun AlphabetIndexBar(
             val letter = index.firstAvailableIn(group) ?: return@mapNotNull null
             val position = index.firstPositionOf(letter) ?: return@mapNotNull null
             CustomAccessibilityAction(stringResource(R.string.lib_index_jump_to, letter.toString())) {
-                latestJump(position, true)
+                latestJump(position, false)
                 true
             }
         }
 
-        Column(
+        Box(
             Modifier
-                .height(barHeight)
+                .height(minOf(barHeight + IndexTouchSlop * 2, maxHeight))
                 .fillMaxWidth()
-                .clip(RoundedCornerShape(AlphabetIndexWidth / 2))
-                .background(
-                    if (touching) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
-                    else androidx.compose.ui.graphics.Color.Transparent,
-                )
                 .semantics {
                     contentDescription = description
                     customActions = jumpActions
                 }
-                .pointerInput(groups, index) {
+                .pointerInput(index, barHeight) {
                     awaitEachGesture {
                         val down = awaitFirstDown()
                         var lastPosition = -1
 
                         // Resolves a touch height to a letter and jumps to it (once per distinct target).
                         fun select(y: Float, animate: Boolean) {
-                            val rowPx = size.height / groups.size.toFloat()
-                            val group = groups[(y / rowPx).toInt().coerceIn(0, groups.lastIndex)]
-                            val letter = index.firstAvailableIn(group) ?: return
-                            val position = index.firstPositionOf(letter) ?: return
+                            val barPx = barHeight.toPx()
+                            val top = (size.height - barPx) / 2f
+                            val row = ((y - top) / (barPx / groups.size)).toInt().coerceIn(0, groups.lastIndex)
+                            val letter = groups[row].first()
                             bubbleLetter = letter
+                            // A letter with no entries is shown in the bubble but does not move the list.
+                            val position = index.firstPositionOf(letter) ?: return
                             if (position != lastPosition) {
                                 lastPosition = position
                                 latestJump(position, animate)
@@ -146,7 +162,7 @@ fun AlphabetIndexBar(
 
                         touching = true
                         try {
-                            select(down.position.y, animate = true)
+                            select(down.position.y, animate = false)
                             down.consume()
                             while (true) {
                                 val event = awaitPointerEvent()
@@ -161,16 +177,27 @@ fun AlphabetIndexBar(
                         }
                     }
                 },
+            contentAlignment = Alignment.CenterEnd,
         ) {
-            groups.forEach { group ->
+        Column(
+            Modifier
+                .height(barHeight)
+                .width(AlphabetIndexWidth)
+                .clip(RoundedCornerShape(AlphabetIndexWidth / 2))
+                .background(
+                    if (touching) MaterialTheme.colorScheme.onSurface.copy(alpha = 0.10f)
+                    else androidx.compose.ui.graphics.Color.Transparent,
+                ),
+        ) {
+            groups.forEachIndexed { row, group ->
                 val letter = group.first()
                 val available = index.firstAvailableIn(group) != null
                 val active = activeLetter != null && activeLetter in group
                 Box(Modifier.fillMaxWidth().weight(1f), contentAlignment = Alignment.Center) {
-                    Text(
+                    if (row % labelStep == 0 || active) Text(
                         letter.toString(),
-                        fontSize = 11.sp,
-                        lineHeight = 11.sp,
+                        fontSize = labelSize,
+                        lineHeight = labelSize,
                         fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
                         textAlign = TextAlign.Center,
                         maxLines = 1,
@@ -183,6 +210,8 @@ fun AlphabetIndexBar(
                     )
                 }
             }
+        }
+
         }
 
         // The bubble sits beside the strip, over the list; offset() mirrors in right-to-left layouts.

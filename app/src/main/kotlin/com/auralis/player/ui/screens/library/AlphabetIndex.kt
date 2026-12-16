@@ -22,15 +22,26 @@ import kotlin.math.ceil
 /** Bucket for names that do not start with A-Z: digits, symbols, other scripts, blank. */
 const val OTHER_LETTER = '#'
 
-/** Every letter the index can show, in display order. */
-val IndexLetters: List<Char> = ('A'..'Z').toList() + OTHER_LETTER
+/** Every letter the index can show, in display order: the # bucket first, then A-Z. */
+val IndexLetters: List<Char> = listOf(OTHER_LETTER) + ('A'..'Z').toList()
 
 /** The index letter [text] is filed under: its first letter without accents, or [OTHER_LETTER]. */
 fun indexLetter(text: String?): Char {
-    val first = text?.trim()?.firstOrNull() ?: return OTHER_LETTER
+    // Invisible marks (BOM, direction marks, controls) are ignored by the collator, so they must not decide the letter.
+    val first = text?.firstOrNull {
+        !it.isWhitespace() && !it.isISOControl() && it.category != CharCategory.FORMAT
+    } ?: return OTHER_LETTER
     // "Édith" files under E and "Ärzte" under A, the same place the locale's collator sorts them.
     val base = Normalizer.normalize(first.toString(), Normalizer.Form.NFD).firstOrNull() ?: return OTHER_LETTER
-    val upper = Character.toUpperCase(base)
+    // Letters with no Unicode decomposition that the collator still files next to a Latin letter.
+    val upper = when (val c = Character.toUpperCase(base)) {
+        '\u00d8', '\u0152' -> 'O'
+        '\u0141' -> 'L'
+        '\u0110', '\u00d0' -> 'D'
+        '\u00c6' -> 'A'
+        '\u00df' -> 'S'
+        else -> c
+    }
     return if (upper in 'A'..'Z') upper else OTHER_LETTER
 }
 
@@ -52,6 +63,15 @@ class AlphabetIndex(private val letterByPosition: List<Char>) {
     /** The letter of the item at [position] (clamped into the list), or null for an empty list. */
     fun letterAt(position: Int): Char? =
         if (letterByPosition.isEmpty()) null else letterByPosition[position.coerceIn(0, letterByPosition.lastIndex)]
+
+    /**
+     * The letter to highlight. Normally that of the first visible item, but a jumped-to item keeps its letter while
+     * it sits in the top grid row, or while the list is at its end and could not scroll it to the top.
+     */
+    fun activeLetter(firstVisible: Int, jumped: Int?, itemsPerRow: Int, atEnd: Boolean): Char? {
+        val keep = jumped != null && jumped >= firstVisible && (atEnd || jumped - firstVisible < itemsPerRow)
+        return letterAt(if (keep) jumped!! else firstVisible)
+    }
 
     /** The first letter of [group] that has at least one item, or null if the whole group is empty. */
     fun firstAvailableIn(group: List<Char>): Char? = group.firstOrNull { hasLetter(it) }

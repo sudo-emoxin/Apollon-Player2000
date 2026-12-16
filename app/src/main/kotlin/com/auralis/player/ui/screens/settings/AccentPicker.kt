@@ -2,6 +2,12 @@ package com.auralis.player.ui.screens.settings
 
 import androidx.annotation.StringRes
 import androidx.compose.animation.core.animateDpAsState
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.scaleIn
+import com.auralis.player.ui.theme.Motion
 import androidx.compose.foundation.Canvas
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
@@ -154,10 +160,12 @@ private fun AccentSwatch(
 private fun SwatchFill(color: Color, selected: Boolean) {
     val ink = MaterialTheme.colorScheme.onSurface
     val innerSize by animateDpAsState(if (selected) 26.dp else 30.dp, label = "swatchSize")
+    // The selection ring fades in/out instead of snapping, and the tick pops in with a short scale.
+    val ringAlpha by animateFloatAsState(if (selected) 1f else 0f, Motion.standard(Motion.Short), label = "swatchRing")
     Box(
         Modifier
             .size(34.dp)
-            .then(if (selected) Modifier.border(2.dp, ink, CircleShape) else Modifier),
+            .border(2.dp, ink.copy(alpha = ringAlpha), CircleShape),
         contentAlignment = Alignment.Center,
     ) {
         Box(
@@ -168,7 +176,11 @@ private fun SwatchFill(color: Color, selected: Boolean) {
                 .then(if (selected) Modifier else Modifier.border(0.5.dp, ink.copy(alpha = 0.18f), CircleShape)),
             contentAlignment = Alignment.Center,
         ) {
-            if (selected) {
+            AnimatedVisibility(
+                visible = selected,
+                enter = fadeIn(Motion.enter(Motion.Short)) + scaleIn(Motion.enter(Motion.Short), initialScale = 0.5f),
+                exit = fadeOut(Motion.exit(90)),
+            ) {
                 Icon(
                     Icons.Default.Check,
                     contentDescription = null,

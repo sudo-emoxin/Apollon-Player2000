@@ -7,6 +7,7 @@ import androidx.media3.common.AudioAttributes
 import androidx.media3.common.C
 import androidx.media3.common.MediaItem
 import androidx.media3.common.PlaybackException
+import androidx.media3.common.PlaybackParameters
 import androidx.media3.common.Player
 import androidx.media3.common.Timeline
 import androidx.media3.exoplayer.ExoPlayer
@@ -64,7 +65,7 @@ class CrossfadeEngine(
     private val listenerA = object : Player.Listener {
         override fun onMediaItemTransition(mediaItem: MediaItem?, reason: Int) {
             when {
-                phase == Phase.IDLE -> Unit
+                phase == Phase.IDLE -> rescheduleTick() // new track: its duration decides when to look next
                 reason != Player.MEDIA_ITEM_TRANSITION_REASON_AUTO -> cancelCrossfade()
                 phase == Phase.FADING && mediaItem?.mediaId == shadowMediaId -> beginHandoff()
                 else -> cancelCrossfade() // queue changed under us; the shadow is playing the wrong track
@@ -76,6 +77,7 @@ class CrossfadeEngine(
             newPosition: Player.PositionInfo,
             reason: Int,
         ) {
+            if (phase == Phase.IDLE) rescheduleTick() // a seek moves the fade window
             // Our own handoff seek happens outside FADING, so it is not caught here.
             if (phase == Phase.FADING &&
                 (reason == Player.DISCONTINUITY_REASON_SEEK || reason == Player.DISCONTINUITY_REASON_SEEK_ADJUSTMENT)
@@ -90,7 +92,15 @@ class CrossfadeEngine(
         }
 
         override fun onTimelineChanged(timeline: Timeline, reason: Int) {
-            if (phase == Phase.FADING) cancelCrossfade()
+            if (phase == Phase.FADING) cancelCrossfade() else if (phase == Phase.IDLE) rescheduleTick()
+        }
+
+        override fun onPlaybackStateChanged(playbackState: Int) {
+            if (phase == Phase.IDLE) rescheduleTick() // the duration becomes known when the player is ready
+        }
+
+        override fun onPlaybackParametersChanged(playbackParameters: PlaybackParameters) {
+            if (phase == Phase.IDLE) rescheduleTick()
         }
 
         override fun onShuffleModeEnabledChanged(shuffleModeEnabled: Boolean) {
@@ -115,7 +125,7 @@ class CrossfadeEngine(
             tickScheduled = false
             if (!started) return
             tickOnce()
-            scheduleTick(TICK_INTERVAL_MS)
+            scheduleTick(nextTickDelayMs())
         }
     }
 
@@ -129,8 +139,21 @@ class CrossfadeEngine(
     /** Re-check playback scheduling after crossfade or sleep-timer settings change. */
     fun onConfigurationChanged() {
         handler.post {
-            if (started) updateTickSchedule()
+            if (started) rescheduleTick() // a pending long sleep may have been planned with the old fade length
         }
+    }
+
+    /** Drops a pending (possibly long) sleep and re-evaluates now. */
+    private fun rescheduleTick() {
+        if (!started) return
+        stopTick()
+        updateTickSchedule()
+    }
+
+    private fun nextTickDelayMs(): Long {
+        if (phase != Phase.IDLE) return TICK_INTERVAL_MS
+        val duration = playerA.duration.takeIf { it != C.TIME_UNSET } ?: 0L
+        return idleTickDelayMs(duration, playerA.currentPosition, crossfadeDurationMs(), playerA.playbackParameters.speed)
     }
 
     fun release() {
@@ -146,10 +169,22 @@ class CrossfadeEngine(
     private fun updateTickSchedule() {
         if (!started || !playerA.playWhenReady || !isEnabled()) {
             if (!isEnabled() && phase != Phase.IDLE) cancelCrossfade()
+            // Crossfade switched off: the idle second player is no longer needed (while it is on it stays, so no
+            // player has to be built on the main thread at the moment a fade starts).
+            if (started && !isEnabled() && phase == Phase.IDLE) releaseShadow()
             stopTick()
             return
         }
         scheduleTick()
+    }
+
+    private fun releaseShadow() {
+        playerB?.let {
+            it.removeListener(listenerB)
+            it.release()
+        }
+        playerB = null
+        shadowMediaId = null
     }
 
     private fun scheduleTick(delayMs: Long = 0L) {

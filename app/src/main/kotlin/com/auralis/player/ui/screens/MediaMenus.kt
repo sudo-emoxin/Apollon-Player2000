@@ -8,7 +8,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.platform.LocalContext
 import com.auralis.player.R
 import com.auralis.player.ui.components.AlbumGridTile
 import com.auralis.player.domain.model.Album
@@ -78,24 +78,28 @@ fun AlbumMenuButton(
     onOpenArtist: (Long) -> Unit,
 ) {
     val editActions = LocalEditFileActions.current
+    val resources = LocalContext.current.resources
     RowMenuButton(
-        items = listOfNotNull(
-            RowMenuItem("Add to Playlist", onClick = { onAddToPlaylist(PlaylistTarget.OfAlbum(album)) }),
-            RowMenuItem("Add to Queue", onClick = { model.addAlbumToQueue(album.id) }),
-            RowMenuItem("Play Next", onClick = { model.playAlbumNext(album.id) }),
-            album.albumArtistId?.let { artistId ->
-                RowMenuItem(stringResource(R.string.media_go_to_artist), onClick = { onOpenArtist(artistId) })
-            },
-            RowMenuItem(
-                "Favorite",
-                onClick = { model.favoriteAlbum(album.id, album.isFavorite) },
-                trailingIcon = if (album.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
-                highlighted = album.isFavorite,
-            ),
-            editActions?.let { actions ->
-                RowMenuItem("Edit File", { actions.editAlbum(album) }, leadingIcon = Icons.Outlined.Edit, dividerBefore = true)
-            },
-        ),
+        // Built only when the menu is opened, not for every album card that scrolls past.
+        items = {
+            listOfNotNull(
+                RowMenuItem("Add to Playlist", onClick = { onAddToPlaylist(PlaylistTarget.OfAlbum(album)) }),
+                RowMenuItem("Add to Queue", onClick = { model.addAlbumToQueue(album.id) }),
+                RowMenuItem("Play Next", onClick = { model.playAlbumNext(album.id) }),
+                album.albumArtistId?.let { artistId ->
+                    RowMenuItem(resources.getString(R.string.media_go_to_artist), onClick = { onOpenArtist(artistId) })
+                },
+                RowMenuItem(
+                    "Favorite",
+                    onClick = { model.favoriteAlbum(album.id, album.isFavorite) },
+                    trailingIcon = if (album.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                    highlighted = album.isFavorite,
+                ),
+                editActions?.let { actions ->
+                    RowMenuItem("Edit File", { actions.editAlbum(album) }, leadingIcon = Icons.Outlined.Edit, dividerBefore = true)
+                },
+            )
+        },
         contentDescription = "Album actions",
         modifier = modifier,
     )
@@ -124,37 +128,38 @@ fun MenuSongRow(
     onOpenAlbum: ((Long) -> Unit)? = null,
 ) {
     val editActions = LocalEditFileActions.current
-    val openFolderLabel = stringResource(R.string.song_open_folder)
-    val refreshLabel = stringResource(R.string.song_refresh_metadata)
-    val goToArtistLabel = stringResource(R.string.media_go_to_artist)
-    val goToAlbumLabel = stringResource(R.string.media_go_to_album)
-    val navigationTargets = songMenuDestinations(song.artistId, song.albumId)
-    val items = buildList {
-        add(RowMenuItem("Play Next", { model.playNext(song) }))
-        add(RowMenuItem("Add to Queue", { model.addToQueue(song) }))
-        add(RowMenuItem("Add to Playlist", { onAddToPlaylist(PlaylistTarget.OfSong(song)) }))
-        navigationTargets.forEach { target ->
-            when (target) {
-                is SongMenuDestination.Artist -> onOpenArtist?.let { onOpen ->
-                    add(RowMenuItem(goToArtistLabel, { onOpen(target.id) }, dividerBefore = true))
-                }
-                is SongMenuDestination.Album -> onOpenAlbum?.let { onOpen ->
-                    add(RowMenuItem(goToAlbumLabel, { onOpen(target.id) }))
+    val resources = LocalContext.current.resources
+    // The menu entries are built only when the three-dot menu is opened (see RowMenuButton), not for every row that
+    // scrolls past: that list, its lambdas and four string lookups were composed for thousands of rows for nothing.
+    val menuItems: () -> List<RowMenuItem> = {
+        val navigationTargets = songMenuDestinations(song.artistId, song.albumId)
+        buildList {
+            add(RowMenuItem("Play Next", { model.playNext(song) }))
+            add(RowMenuItem("Add to Queue", { model.addToQueue(song) }))
+            add(RowMenuItem("Add to Playlist", { onAddToPlaylist(PlaylistTarget.OfSong(song)) }))
+            navigationTargets.forEach { target ->
+                when (target) {
+                    is SongMenuDestination.Artist -> onOpenArtist?.let { onOpen ->
+                        add(RowMenuItem(resources.getString(R.string.media_go_to_artist), { onOpen(target.id) }, dividerBefore = true))
+                    }
+                    is SongMenuDestination.Album -> onOpenAlbum?.let { onOpen ->
+                        add(RowMenuItem(resources.getString(R.string.media_go_to_album), { onOpen(target.id) }))
+                    }
                 }
             }
-        }
-        add(RowMenuItem(openFolderLabel, { model.openSongFolder(song) }))
-        add(RowMenuItem(refreshLabel, { model.refreshSongMetadata(song) }))
-        addAll(extraItems)
-        if (editActions != null) {
-            add(RowMenuItem("Edit File", { editActions.editSong(song) }, leadingIcon = Icons.Outlined.Edit, dividerBefore = true))
+            add(RowMenuItem(resources.getString(R.string.song_open_folder), { model.openSongFolder(song) }))
+            add(RowMenuItem(resources.getString(R.string.song_refresh_metadata), { model.refreshSongMetadata(song) }))
+            addAll(extraItems)
+            if (editActions != null) {
+                add(RowMenuItem("Edit File", { editActions.editSong(song) }, leadingIcon = Icons.Outlined.Edit, dividerBefore = true))
+            }
         }
     }
     ShowcaseSongRow(
         song = song,
         onPlay = onPlay,
         onFavorite = { model.favorite(song) },
-        menuItems = items,
+        menuItems = menuItems,
         modifier = modifier,
         isCurrent = isCurrent,
         leading = leading,

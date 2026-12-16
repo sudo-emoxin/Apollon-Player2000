@@ -1,6 +1,9 @@
 package com.auralis.player.ui.components
 
 import androidx.compose.foundation.clickable
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -42,6 +45,10 @@ import androidx.compose.ui.res.stringResource
 import com.auralis.player.domain.model.Album
 import com.auralis.player.domain.model.Artist
 import com.auralis.player.domain.model.Song
+
+import com.auralis.player.ui.theme.Motion
+import com.auralis.player.ui.theme.pressScale
+import com.auralis.player.ui.theme.pressClickable
 
 @Composable
 fun ScreenHeader(
@@ -103,11 +110,37 @@ fun ShowcaseSongRow(
     leading: (@Composable () -> Unit)? = null,
     dragHandle: (@Composable () -> Unit)? = null,
     showAlbum: Boolean = true,
+) = ShowcaseSongRow(song, onPlay, onFavorite, { menuItems }, modifier, isCurrent, leading, dragHandle, showAlbum)
+
+/**
+ * Same row, but the three-dot menu entries come from [menuItems], which only runs once the menu is opened.
+ * Building the list (and looking up its labels) for every row that scrolls past was the largest per-row cost
+ * of a fast scroll, for a menu that almost no row ever shows.
+ */
+@Composable
+fun ShowcaseSongRow(
+    song: Song,
+    onPlay: () -> Unit,
+    onFavorite: () -> Unit,
+    menuItems: () -> List<RowMenuItem>,
+    modifier: Modifier = Modifier,
+    isCurrent: Boolean = false,
+    leading: (@Composable () -> Unit)? = null,
+    dragHandle: (@Composable () -> Unit)? = null,
+    showAlbum: Boolean = true,
 ) {
     val scheme = MaterialTheme.colorScheme
+    val interaction = remember { MutableInteractionSource() }
+    val titleColor by animateColorAsState(
+        targetValue = if (isCurrent) scheme.primary else scheme.onSurface,
+        animationSpec = Motion.standard(Motion.Short),
+        label = "songTitleColor",
+    )
     Column(modifier.fillMaxWidth()) {
         Row(
-            Modifier.fillMaxWidth().clickable(onClick = onPlay)
+            Modifier.fillMaxWidth()
+                .pressScale(interaction, Motion.RowPressedScale)
+                .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onPlay)
                 .padding(start = if (dragHandle != null) 4.dp else 16.dp, end = 6.dp, top = 5.dp, bottom = 5.dp),
             verticalAlignment = Alignment.CenterVertically,
         ) {
@@ -122,7 +155,7 @@ fun ShowcaseSongRow(
                 Text(
                     song.title,
                     style = MaterialTheme.typography.titleMedium,
-                    color = if (isCurrent) scheme.primary else scheme.onSurface,
+                    color = titleColor,
                     maxLines = 1,
                     overflow = TextOverflow.Ellipsis,
                 )
@@ -138,10 +171,11 @@ fun ShowcaseSongRow(
                 )
             }
             GlassIconButton(onClick = onFavorite, size = 40.dp) {
-                Icon(
-                    if (song.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                AnimatedHeart(
+                    isFavorite = song.isFavorite,
                     contentDescription = if (song.isFavorite) "Remove from favorites" else "Add to favorites",
-                    tint = if (song.isFavorite) scheme.primary else scheme.onSurfaceVariant,
+                    activeTint = scheme.primary,
+                    inactiveTint = scheme.onSurfaceVariant,
                 )
             }
             RowMenuButton(items = menuItems, contentDescription = "Song actions")
@@ -178,16 +212,28 @@ fun RowMenuButton(
     contentDescription: String,
     modifier: Modifier = Modifier,
     buttonSize: Dp = 40.dp,
+) = RowMenuButton({ items }, contentDescription, modifier, buttonSize)
+
+/** [items] is only called once the button has been tapped, so rows that are never opened never build their menu. */
+@Composable
+fun RowMenuButton(
+    items: () -> List<RowMenuItem>,
+    contentDescription: String,
+    modifier: Modifier = Modifier,
+    buttonSize: Dp = 40.dp,
 ) {
     var expanded by remember { mutableStateOf(false) }
+    // The glass menu (palette, entry list, popup state) is only built once the button has been tapped: every song row and
+    // album card has one of these, and nearly all of them are never opened while the list scrolls past.
+    var everOpened by remember { mutableStateOf(false) }
     Box(modifier) {
-        GlassIconButton(onClick = { expanded = true }, size = buttonSize) {
+        GlassIconButton(onClick = { everOpened = true; expanded = true }, size = buttonSize) {
             Icon(Icons.Default.MoreVert, contentDescription = contentDescription, tint = MaterialTheme.colorScheme.onSurfaceVariant)
         }
-        GlassDropdownMenu(
+        if (everOpened) GlassDropdownMenu(
             expanded = expanded,
             onDismissRequest = { expanded = false },
-            entries = items.map { item ->
+            entries = items().map { item ->
                 GlassMenuEntry(
                     label = item.label,
                     onClick = item.onClick,
@@ -204,12 +250,24 @@ fun RowMenuButton(
 
 @Composable
 fun AlbumTile(album: Album, onClick: () -> Unit, modifier: Modifier = Modifier, onFavorite: (() -> Unit)? = null) {
-    Column(modifier = modifier.clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(8.dp)) {
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        modifier = modifier
+            .pressScale(interaction)
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
+            .padding(8.dp),
+    ) {
         Box {
             ArtworkImage(album.artworkUri, Modifier.fillMaxWidth().height(156.dp), targetSize = 156.dp, shape = MaterialTheme.shapes.medium)
             if (onFavorite != null) {
                 GlassToolbarButton(onClick = onFavorite, modifier = Modifier.align(Alignment.TopEnd)) {
-                    Icon(if (album.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, contentDescription = stringResource(if (album.isFavorite) com.auralis.player.R.string.details_unfavorite_album else com.auralis.player.R.string.details_favorite_album), tint = MaterialTheme.colorScheme.primary)
+                    AnimatedHeart(
+                        isFavorite = album.isFavorite,
+                        contentDescription = stringResource(if (album.isFavorite) com.auralis.player.R.string.details_unfavorite_album else com.auralis.player.R.string.details_favorite_album),
+                        activeTint = MaterialTheme.colorScheme.primary,
+                        inactiveTint = MaterialTheme.colorScheme.primary,
+                    )
                 }
             }
         }
@@ -221,8 +279,14 @@ fun AlbumTile(album: Album, onClick: () -> Unit, modifier: Modifier = Modifier, 
 
 @Composable
 fun ArtistRow(artist: Artist, onClick: () -> Unit, modifier: Modifier = Modifier, onFavorite: (() -> Unit)? = null) {
+    val interaction = remember { MutableInteractionSource() }
     Row(
-        modifier = modifier.fillMaxWidth().clip(MaterialTheme.shapes.medium).clickable(onClick = onClick).padding(horizontal = 16.dp, vertical = 10.dp),
+        modifier = modifier
+            .fillMaxWidth()
+            .pressScale(interaction, Motion.RowPressedScale)
+            .clip(MaterialTheme.shapes.medium)
+            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onClick)
+            .padding(horizontal = 16.dp, vertical = 10.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         ArtworkImage(artist.artworkUri, Modifier.size(50.dp).clip(CircleShape), targetSize = 50.dp, shape = CircleShape)
@@ -233,7 +297,12 @@ fun ArtistRow(artist: Artist, onClick: () -> Unit, modifier: Modifier = Modifier
         }
         if (onFavorite != null) {
             GlassIconButton(onClick = onFavorite, size = 44.dp) {
-                Icon(if (artist.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder, contentDescription = stringResource(if (artist.isFavorite) com.auralis.player.R.string.details_unfavorite_artist else com.auralis.player.R.string.details_favorite_artist), tint = MaterialTheme.colorScheme.primary)
+                AnimatedHeart(
+                    isFavorite = artist.isFavorite,
+                    contentDescription = stringResource(if (artist.isFavorite) com.auralis.player.R.string.details_unfavorite_artist else com.auralis.player.R.string.details_favorite_artist),
+                    activeTint = MaterialTheme.colorScheme.primary,
+                    inactiveTint = MaterialTheme.colorScheme.primary,
+                )
             }
         } else {
             Icon(Icons.Default.PlayArrow, contentDescription = null, tint = MaterialTheme.colorScheme.primary)

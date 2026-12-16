@@ -105,6 +105,21 @@ interface PlaylistDao {
         touch(playlistId, now)
     }
 
+    /**
+     * Appends [songIds] in order to the end of the playlist in ONE transaction, repeats allowed (same rule as
+     * [appendSong]). Looping [appendSong] committed once per song and re-ran every playlist query each time.
+     */
+    @Transaction
+    suspend fun appendSongs(playlistId: Long, songIds: List<Long>, now: Long) {
+        var position = nextPosition(playlistId)
+        for (songId in songIds) {
+            addSongToPlaylist(
+                PlaylistSongCrossRef(playlistId = playlistId, songId = songId, position = position++, addedAt = now),
+            )
+        }
+        touch(playlistId, now)
+    }
+
     /** Ids of every song the playlist already holds (unavailable songs included, so they are never added twice). */
     @Query("SELECT DISTINCT songId FROM playlist_songs WHERE playlistId = :playlistId")
     suspend fun getSongIds(playlistId: Long): List<Long>

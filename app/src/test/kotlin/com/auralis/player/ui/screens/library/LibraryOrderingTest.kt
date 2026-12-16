@@ -25,7 +25,7 @@ class LibraryOrderingTest {
         id = id, documentId = "d$id", folderId = 1L, title = title, artistId = artistId, artistName = artist,
         albumId = albumId, albumTitle = null, genreId = null, composer = null, year = year,
         trackNumber = null, totalTracks = null, discNumber = 1, totalDiscs = null,
-        durationMs = 1000L, isFavorite = false, playCount = 0, lastPlayedAt = null, genreName = genre,
+        durationMs = 1000L, isFavorite = false, genreName = genre,
     )
 
     private fun album(id: Long, title: String, artistId: Long? = null, releaseDate: String? = null, year: Int? = null) =

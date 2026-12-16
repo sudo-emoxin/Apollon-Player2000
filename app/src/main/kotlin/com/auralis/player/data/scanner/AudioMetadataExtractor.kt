@@ -37,7 +37,7 @@ class AudioMetadataExtractor @Inject constructor(@ApplicationContext private val
      * @param fallbackTitle used when the file has no embedded title tag —
      *   the display name, minus its extension.
      */
-    fun extract(treeUri: Uri, documentId: String, fallbackTitle: String): ExtractedMetadata? {
+    fun extract(treeUri: Uri, documentId: String, fallbackTitle: String, includeArtwork: Boolean = true): ExtractedMetadata? {
         val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
         val retriever = MediaMetadataRetriever()
         return try {
@@ -75,7 +75,7 @@ class AudioMetadataExtractor @Inject constructor(@ApplicationContext private val
                 } else {
                     null
                 },
-                artworkBytes = retriever.embeddedPicture,
+                artworkBytes = if (includeArtwork) retriever.embeddedPicture else null,
                 releaseDate = releaseDate,
             )
         } catch (e: Exception) {
@@ -83,8 +83,25 @@ class AudioMetadataExtractor @Inject constructor(@ApplicationContext private val
             // error. The caller skips this document for the current scan
             // pass rather than crashing the whole scan.
             null
+        } catch (e: OutOfMemoryError) {
+            null // A corrupt or oversized tag: skip this file.
         } finally {
-            retriever.release()
+            runCatching { retriever.release() } // release() itself can throw on API 29+.
+        }
+    }
+
+    /** Only the embedded cover of one file, or null. Lets a scan read covers for albums that still need one, not for every track. */
+    fun extractArtwork(treeUri: Uri, documentId: String): ByteArray? {
+        val retriever = MediaMetadataRetriever()
+        return try {
+            retriever.setDataSource(context, DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId))
+            retriever.embeddedPicture
+        } catch (e: Exception) {
+            null
+        } catch (e: OutOfMemoryError) {
+            null
+        } finally {
+            runCatching { retriever.release() }
         }
     }
 

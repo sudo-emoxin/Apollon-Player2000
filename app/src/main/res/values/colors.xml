@@ -1,4 +1,6 @@
 <?xml version="1.0" encoding="utf-8"?>
 <resources>
     <color name="window_background">#FFFFFF</color>
+    <!-- The startup loading screen and the window behind it: pure black in light and dark mode alike. -->
+    <color name="loading_background">#000000</color>
 </resources>

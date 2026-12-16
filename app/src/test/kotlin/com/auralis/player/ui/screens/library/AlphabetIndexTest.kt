@@ -55,6 +55,30 @@ class AlphabetIndexTest {
     }
 
     @Test
+    fun invisibleMarksAndUndecomposableLettersFileWithTheirLetter() {
+        assertEquals('A', indexLetter("\ufeffAbba"))
+        assertEquals('B', indexLetter("\u200fBeck"))
+        assertEquals('O', indexLetter("\u00d8ye"))
+        assertEquals('L', indexLetter("\u0142ona"))
+    }
+
+    @Test
+    fun jumpedLetterStaysHighlightedInAGridRowAndAtTheEnd() {
+        val index = buildAlphabetIndex(listOf("Abba", "Beck", "Cher", "Dido")) { it }!!
+        assertEquals('B', index.activeLetter(0, jumped = 1, itemsPerRow = 2, atEnd = false))
+        assertEquals('D', index.activeLetter(1, jumped = 3, itemsPerRow = 1, atEnd = true))
+        // Scrolled away: back to the first visible item.
+        assertEquals('C', index.activeLetter(2, jumped = 1, itemsPerRow = 2, atEnd = false))
+    }
+
+    @Test
+    fun aVeryLargeLibraryResolvesEveryLetterToItsFirstItem() {
+        val titles = ('A'..'Z').flatMap { letter -> List(2_000) { "$letter$it" } }
+        val index = buildAlphabetIndex(titles) { it }!!
+        ('A'..'Z').forEachIndexed { i, letter -> assertEquals(i * 2_000, index.firstPositionOf(letter)) }
+    }
+
+    @Test
     fun emptyListHasNoIndex() {
         assertNull(buildAlphabetIndex(emptyList<String>()) { it })
     }

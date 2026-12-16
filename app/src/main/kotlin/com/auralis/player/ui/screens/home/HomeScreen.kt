@@ -51,8 +51,10 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import com.auralis.player.R
 import com.auralis.player.domain.model.Album
 import com.auralis.player.domain.model.Song
@@ -71,6 +73,10 @@ import com.auralis.player.ui.screens.MenuSongRow
 import com.auralis.player.ui.screens.MusicScreensViewModel
 import com.auralis.player.ui.screens.PlaylistTarget
 import com.auralis.player.ui.screens.PlaylistTargetDialog
+import com.auralis.player.ui.theme.EntranceTracker
+import com.auralis.player.ui.theme.Motion
+import com.auralis.player.ui.theme.rememberEntranceTracker
+import com.auralis.player.ui.theme.staggeredEntrance
 
 /**
  * Width of an album card in the Home carousels. The cover is square, so this is also its height:
@@ -88,20 +94,22 @@ private val SongDividerInset = 72.dp
 /**
  * The Home page: one vertically scrolling list, `Header > Recently Played > Today's Suggestions >
  * Your Favorites > Today's Music`. Every section is a plain item of the single [LazyColumn]; the
- * three album rows scroll sideways only. The bottom bar and mini player are laid out by the
- * Scaffold, which pads this screen, so the last song can always be scrolled fully into view.
+ * three album rows scroll sideways only. The list runs behind the floating mini player and glass bottom
+ * bar, and [bottomInset] (their height) is its end padding, so the last song can always be scrolled
+ * fully into view.
  */
 @Composable
-fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpenSearch: () -> Unit) {
+fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpenSearch: () -> Unit, bottomInset: Dp = 0.dp) {
     val model: MusicScreensViewModel = hiltViewModel()
     // Nullable "not loaded yet" states keep a section from flashing its empty state for a frame.
-    val stats by model.stats.collectAsState(initial = null)
-    val scan by model.scanProgress.collectAsState()
-    val history by model.recentHistory.collectAsState(initial = null)
-    val albumList by model.albums.collectAsState(initial = null)
-    val artists by model.artists.collectAsState(initial = emptyList())
-    val favoriteAlbums by model.favoriteAlbums.collectAsState(initial = emptyList())
-    val daily by model.dailyMix.collectAsState(initial = null)
+    // Lifecycle-aware: with the app in the background, play-count updates no longer re-query and re-rank the library.
+    val stats by model.stats.collectAsStateWithLifecycle(initialValue = null)
+    val scan by model.scanProgress.collectAsStateWithLifecycle()
+    val history by model.recentHistory.collectAsStateWithLifecycle(initialValue = null)
+    val albumList by model.albums.collectAsStateWithLifecycle(initialValue = null)
+    val artists by model.artists.collectAsStateWithLifecycle(initialValue = emptyList())
+    val favoriteAlbums by model.favoriteAlbums.collectAsStateWithLifecycle(initialValue = emptyList())
+    val daily by model.dailyMix.collectAsStateWithLifecycle(initialValue = null)
 
     // How many of Today's Music are shown. The count lives in the view model, so it survives
     // recompositions and unrelated state changes, and also an activity recreation (rotation, theme
@@ -131,9 +139,11 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
     val libraryEmpty = stats?.songCount == 0
     // Today's Music is paged: the first page, then one more page per "Show More" until all are shown.
     val displayedSongs = remember(todaysSongs, visibleSongCount) { todaysSongs.firstVisible(visibleSongCount) }
-    val hasMoreSongs = hasMoreToShow(todaysSongs.size, visibleSongCount)
+    val hasMoreSongs = hasMoreToShow(daily?.totalSongs ?: 0, visibleSongCount)
 
     val listState = rememberLazyListState()
+    // Each section eases in the first time it appears; nothing replays while scrolling back and forth.
+    val entrance = rememberEntranceTracker()
     val recentRowState = rememberLazyListState()
     val suggestionsRowState = rememberLazyListState()
     val favoritesRowState = rememberLazyListState()
@@ -147,7 +157,7 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
 
     fun artistLine(album: Album): String = album.albumArtistId?.let(artistNames::get) ?: unknownArtist
 
-    LazyColumn(modifier = Modifier.fillMaxSize(), state = listState) {
+    LazyColumn(modifier = Modifier.fillMaxSize(), state = listState, contentPadding = PaddingValues(bottom = bottomInset)) {
         item(key = "header") {
             ScreenHeader(
                 title = "Auralis",
@@ -180,7 +190,7 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
         } else {
             // --- Recently Played -------------------------------------------------
             if (recentItems != null) {
-                item(key = "recent_header") { HomeSectionHeader("Recently Played") }
+                item(key = "recent_header") { HomeSectionHeader("Recently Played", modifier = Modifier.staggeredEntrance(entrance, "recent_header", 0)) }
                 if (recentItems.isEmpty()) {
                     item(key = "recent_empty") { RecentEmptyState() }
                 } else {
@@ -190,21 +200,22 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
                             contentPadding = PaddingValues(horizontal = 16.dp),
                             horizontalArrangement = Arrangement.spacedBy(CarouselSpacing),
                         ) {
-                            items(recentItems, key = { it.key }) { entry ->
+                            itemsIndexed(recentItems, key = { _, entry -> entry.key }) { index, entry ->
+                                val cardEntrance = Modifier.staggeredEntrance(entrance, "recent_${entry.key}", cardOrder(index))
                                 when (entry) {
                                     is RecentItem.OfAlbum -> AlbumCard(
                                         entry.album,
                                         artistName = artistLine(entry.album),
                                         model = model,
                                         onOpen = { onOpenAlbum(entry.album.id) },
-                                        modifier = Modifier.width(AlbumCardWidth),
+                                        modifier = cardEntrance.width(AlbumCardWidth),
                                         onAddToPlaylist = { playlistTarget = it },
                                         onOpenArtist = onOpenArtist,
                                     )
                                     is RecentItem.OfSong -> SongCoverTile(
                                         entry.song,
                                         onClick = { model.play(listOf(entry.song)) },
-                                        modifier = Modifier.width(AlbumCardWidth),
+                                        modifier = cardEntrance.width(AlbumCardWidth),
                                     )
                                 }
                             }
@@ -215,17 +226,19 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
 
             // --- Today's Suggestions ---------------------------------------------
             if (suggestions.isNotEmpty()) {
-                item(key = "suggestions_header") { HomeSectionHeader("Today's Suggestions", "Picked for you today") }
+                item(key = "suggestions_header") {
+                    HomeSectionHeader("Today's Suggestions", "Picked for you today", modifier = Modifier.staggeredEntrance(entrance, "suggestions_header", 0))
+                }
                 item(key = "suggestions_row") {
-                    AlbumRow(suggestions, suggestionsRowState, "suggestion_", ::artistLine, onOpenAlbum, onOpenArtist, model) { playlistTarget = it }
+                    AlbumRow(suggestions, suggestionsRowState, "suggestion_", entrance, ::artistLine, onOpenAlbum, onOpenArtist, model) { playlistTarget = it }
                 }
             }
 
             // --- Your Favorites --------------------------------------------------
             if (favoriteAlbums.isNotEmpty()) {
-                item(key = "favorites_header") { HomeSectionHeader("Your Favorites") }
+                item(key = "favorites_header") { HomeSectionHeader("Your Favorites", modifier = Modifier.staggeredEntrance(entrance, "favorites_header", 0)) }
                 item(key = "favorites_row") {
-                    AlbumRow(favoriteAlbums, favoritesRowState, "favorite_", ::artistLine, onOpenAlbum, onOpenArtist, model) { playlistTarget = it }
+                    AlbumRow(favoriteAlbums, favoritesRowState, "favorite_", entrance, ::artistLine, onOpenAlbum, onOpenArtist, model) { playlistTarget = it }
                 }
             }
 
@@ -234,6 +247,7 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
                 item(key = "songs_header") {
                     HomeSectionHeader(
                         "Today's Music",
+                        modifier = Modifier.staggeredEntrance(entrance, "songs_header", 0),
                         trailing = {
                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                                 PlayAction(onClick = { model.playInOrder(displayedSongs) }, compact = true)
@@ -247,7 +261,7 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
                         },
                     )
                 }
-                itemsIndexed(displayedSongs, key = { _, song -> "today_${song.id}" }) { index, song ->
+                itemsIndexed(displayedSongs, key = { _, song -> "today_${song.id}" }, contentType = { _, _ -> "song" }) { index, song ->
                     MenuSongRow(
                         song = song,
                         model = model,
@@ -255,6 +269,7 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
                         onAddToPlaylist = { playlistTarget = it },
                         onOpenArtist = onOpenArtist,
                         onOpenAlbum = onOpenAlbum,
+                        modifier = Modifier.staggeredEntrance(entrance, "today_${song.id}", index),
                     )
                 }
                 if (hasMoreSongs) {
@@ -275,6 +290,9 @@ fun HomeScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, onOpen
     PlaylistTargetDialog(playlistTarget, model) { playlistTarget = null }
 }
 
+/** Only the cards visible when Home opens take part in the stagger; later ones just appear as they scroll in. */
+private fun cardOrder(index: Int): Int = if (index in 0..2) index + 1 else Motion.MaxStaggered
+
 /** The Activity behind a (possibly wrapped) Context, or null if there is none. */
 private tailrec fun Context.findActivity(): Activity? = when (this) {
     is Activity -> this
@@ -291,6 +309,7 @@ private fun AlbumRow(
     albums: List<Album>,
     state: LazyListState,
     keyPrefix: String,
+    entrance: EntranceTracker,
     artistLine: (Album) -> String,
     onOpenAlbum: (Long) -> Unit,
     onOpenArtist: (Long) -> Unit,
@@ -302,13 +321,15 @@ private fun AlbumRow(
         contentPadding = PaddingValues(horizontal = 16.dp),
         horizontalArrangement = Arrangement.spacedBy(CarouselSpacing),
     ) {
-        items(albums, key = { "$keyPrefix${it.id}" }) { album ->
+        itemsIndexed(albums, key = { _, it -> "$keyPrefix${it.id}" }) { index, album ->
             AlbumCard(
                 album,
                 artistName = artistLine(album),
                 model = model,
                 onOpen = { onOpenAlbum(album.id) },
-                modifier = Modifier.width(AlbumCardWidth),
+                modifier = Modifier
+                    .staggeredEntrance(entrance, "$keyPrefix${album.id}", cardOrder(index))
+                    .width(AlbumCardWidth),
                 onAddToPlaylist = onAddToPlaylist,
                 onOpenArtist = onOpenArtist,
             )
@@ -317,9 +338,14 @@ private fun AlbumRow(
 }
 
 @Composable
-private fun HomeSectionHeader(title: String, subtitle: String? = null, trailing: (@Composable () -> Unit)? = null) {
+private fun HomeSectionHeader(
+    title: String,
+    subtitle: String? = null,
+    modifier: Modifier = Modifier,
+    trailing: (@Composable () -> Unit)? = null,
+) {
     Row(
-        modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 12.dp),
+        modifier = modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 24.dp, bottom = 12.dp),
         verticalAlignment = Alignment.CenterVertically,
     ) {
         Column(Modifier.weight(1f)) {

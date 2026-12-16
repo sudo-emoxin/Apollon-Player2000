@@ -38,7 +38,31 @@ import androidx.compose.material3.IconButton
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.rememberCoroutineScope
+import androidx.compose.material3.CircularProgressIndicator
+import androidx.compose.material3.TextButton
+import androidx.lifecycle.compose.LocalLifecycleOwner
+import androidx.lifecycle.flowWithLifecycle
+import androidx.paging.LoadState
+import androidx.paging.cachedIn
+import androidx.paging.compose.collectAsLazyPagingItems
+import androidx.paging.compose.itemKey
+import com.auralis.player.domain.model.CollectionCounts
+import com.auralis.player.domain.model.CollectionKind
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
+import androidx.lifecycle.Lifecycle
+import kotlinx.coroutines.delay
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.cancel
+import androidx.compose.runtime.DisposableEffect
+import kotlinx.coroutines.launch
 import androidx.compose.runtime.collectAsState
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
@@ -81,24 +105,60 @@ fun CollectionDetailScreen(
     bottomInset: Dp = 0.dp,
 ) {
     val model: MusicScreensViewModel = hiltViewModel()
-    val songsFlow = remember(model, collection) {
+    val kind = remember(collection) {
         when (collection) {
-            SmartCollection.FAVORITES -> model.favoriteSongsAll
-            SmartCollection.RECENTLY_PLAYED -> model.recentlyPlayedAll
-            SmartCollection.MOST_PLAYED -> model.mostPlayedAll
+            SmartCollection.FAVORITES -> CollectionKind.FAVORITES
+            SmartCollection.RECENTLY_PLAYED -> CollectionKind.RECENTLY_PLAYED
+            SmartCollection.MOST_PLAYED -> CollectionKind.MOST_PLAYED
         }
     }
-    val songs by songsFlow.collectAsState(initial = emptyList())
+    val scope = rememberCoroutineScope()
+    var query by rememberSaveable { mutableStateOf("") }
+    // The search runs in the database, so it waits for a short pause in typing instead of querying per keystroke.
+    var activeQuery by remember { mutableStateOf(query.trim()) }
+    LaunchedEffect(query) {
+        if (query.trim() != activeQuery) {
+            if (query.isNotBlank()) delay(250)
+            activeQuery = query.trim()
+        }
+    }
+    // Pages come from the database as they are scrolled to. Delivery to the list stops while the screen is not STARTED.
+    val lifecycle = LocalLifecycleOwner.current.lifecycle
+    // One pager for the whole visit: the search text is a flow, so typing never rebuilds the pager or re-reads the
+    // database. Cached in this screen's scope. While the screen is not STARTED the search text is blanked, which
+    // releases the search rows (the plain Room pager keeps its cached pages and scroll position).
+    val started by remember(lifecycle) {
+        lifecycle.currentStateFlow.map { it.isAtLeast(Lifecycle.State.STARTED) }.distinctUntilChanged()
+    }.collectAsState(initial = true)
+    val queries = remember { MutableStateFlow(activeQuery) }
+    LaunchedEffect(activeQuery, started) { queries.value = if (started) activeQuery else "" }
+    val pages = remember(model, kind, lifecycle) {
+        model.pagedCollection(kind, queries).cachedIn(scope).flowWithLifecycle(lifecycle)
+    }
+    val paged = pages.collectAsLazyPagingItems()
+    val counts by model.collectionCounts.collectAsStateWithLifecycle(initialValue = CollectionCounts())
     val playerState by model.playerState.collectAsState()
     val context = LocalContext.current
     val scheme = MaterialTheme.colorScheme
 
-    var query by rememberSaveable { mutableStateOf("") }
     var pickerTarget by remember { mutableStateOf<PlaylistTarget?>(null) }
 
     val name = stringResource(collection.titleRes)
-    val shown = remember(songs, query) { songs.matching(query) }
-    val totalDuration = remember(songs) { formatTotalDuration(songs.sumOf { it.durationMs }) }
+    val total = when (kind) {
+        CollectionKind.FAVORITES -> counts.favorites
+        CollectionKind.RECENTLY_PLAYED -> counts.recentlyPlayed
+        CollectionKind.MOST_PLAYED -> counts.mostPlayed
+    }
+    val totalMs = when (kind) {
+        CollectionKind.FAVORITES -> counts.favoritesMs
+        CollectionKind.RECENTLY_PLAYED -> counts.recentlyPlayedMs
+        CollectionKind.MOST_PLAYED -> counts.mostPlayedMs
+    }
+    val totalDuration = remember(totalMs) { formatTotalDuration(totalMs) }
+    // Play actions use the whole collection, read in order when tapped, not just the pages that happen to be loaded.
+    fun playAll(action: (List<Song>) -> Unit) {
+        scope.launch { action(model.collectionSongs(kind)) }
+    }
 
     val palette = rememberAccentPalette()
     val isDark = scheme.background.luminance() < 0.5f
@@ -108,6 +168,7 @@ fun CollectionDetailScreen(
     val bottomColor by animateColorAsState(stops[2], tween(500), label = "collectionBottom")
 
     val listState = rememberLazyListState()
+    LaunchedEffect(activeQuery) { if (listState.firstVisibleItemIndex > 0) listState.scrollToItem(0) }
     val showTitleBar by remember { derivedStateOf { listState.firstVisibleItemIndex >= 1 } }
 
     fun toast(message: String) = Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
@@ -130,7 +191,7 @@ fun CollectionDetailScreen(
                             modifier = Modifier.shadow(18.dp, RoundedCornerShape(12.dp)),
                         )
                     },
-                    songCount = songs.size,
+                    songCount = total,
                     totalDuration = totalDuration,
                     wide = wide,
                     kindLabel = "Collection",
@@ -138,47 +199,69 @@ fun CollectionDetailScreen(
             }
             item(key = "controls") {
                 CollectionControls(
-                    hasTracks = songs.isNotEmpty(),
+                    hasTracks = total > 0,
                     query = query,
                     onQueryChange = { query = it },
-                    onPlay = { model.play(songs, 0) },
-                    onShuffle = { model.shuffle(songs) },
-                    onPlayNext = { model.playAllNext(songs); toast("Playing ${songs.size} songs next") },
-                    onAddToQueue = { model.addAllToQueue(songs); toast("Added ${songs.size} songs to the queue") },
+                    onPlay = { playAll { model.play(it, 0) } },
+                    onShuffle = { playAll { model.shuffle(it) } },
+                    onPlayNext = { playAll { model.playAllNext(it); toast("Playing ${it.size} songs next") } },
+                    onAddToQueue = { playAll { model.addAllToQueue(it); toast("Added ${it.size} songs to the queue") } },
                 )
             }
+            val refresh = paged.loadState.refresh
             when {
-                songs.isEmpty() -> item(key = "empty") { EmptyCollection(collection) }
-                shown.isEmpty() -> item(key = "no-match") {
+                total == 0 -> item(key = "empty") { EmptyCollection(collection) }
+                refresh is LoadState.Error -> item(key = "error") {
+                    LoadError("Couldn’t load $name.") { paged.retry() }
+                }
+                paged.itemCount == 0 && refresh is LoadState.Loading -> item(key = "loading") {
+                    Box(Modifier.fillMaxWidth().padding(32.dp), contentAlignment = Alignment.Center) {
+                        CircularProgressIndicator(Modifier.size(28.dp), strokeWidth = 2.dp)
+                    }
+                }
+                paged.itemCount == 0 -> item(key = "no-match") {
                     Text(
-                        "No songs in $name match “${query.trim()}”.",
+                        "No songs in $name match “$activeQuery”.",
                         style = MaterialTheme.typography.bodyMedium,
                         color = scheme.onSurfaceVariant,
                         textAlign = TextAlign.Center,
                         modifier = Modifier.fillMaxWidth().padding(32.dp),
                     )
                 }
-                else -> items(shown, key = { it.id }) { song ->
-                    val isCurrent = playerState.currentSong?.id == song.id
-                    MenuSongRow(
-                        song = song,
-                        model = model,
-                        // Tapping the song that is already playing pauses / resumes it; any other song starts the list there.
-                        onPlay = {
-                            if (isCurrent) model.player.togglePlayPause()
-                            else model.play(shown, shown.indexOfFirst { it.id == song.id }.coerceAtLeast(0))
-                        },
-                        onAddToPlaylist = { pickerTarget = it },
-                        onOpenArtist = onOpenArtist,
-                        onOpenAlbum = onOpenAlbum,
-                        modifier = Modifier.animateItem(),
-                        isCurrent = isCurrent,
-                        extraItems = if (collection == SmartCollection.FAVORITES) {
-                            listOf(RowMenuItem("Remove from Favorites", { model.favorite(song) }))
-                        } else {
-                            emptyList()
-                        },
-                    )
+                else -> {
+                    items(count = paged.itemCount, key = paged.itemKey { it.id }) { index ->
+                        val song = paged[index] ?: return@items
+                        val isCurrent = playerState.currentSong?.id == song.id
+                        MenuSongRow(
+                            song = song,
+                            model = model,
+                            // Tapping the song that is already playing pauses / resumes it; any other song starts the
+                            // whole (searched) collection at that song, not only the pages loaded so far.
+                            onPlay = {
+                                if (isCurrent) {
+                                    model.player.togglePlayPause()
+                                } else {
+                                    scope.launch {
+                                        val all = model.collectionSongs(kind, activeQuery)
+                                        model.play(all, all.indexOfFirst { it.id == song.id }.coerceAtLeast(0))
+                                    }
+                                }
+                            },
+                            onAddToPlaylist = { pickerTarget = it },
+                            onOpenArtist = onOpenArtist,
+                            onOpenAlbum = onOpenAlbum,
+                            modifier = Modifier.animateItem(),
+                            isCurrent = isCurrent,
+                            extraItems = if (collection == SmartCollection.FAVORITES) {
+                                listOf(RowMenuItem("Remove from Favorites", { model.favorite(song) }))
+                            } else {
+                                emptyList()
+                            },
+                        )
+                    }
+                    if (paged.loadState.append is LoadState.Error) {
+                        item(key = "append-error") { LoadError("Couldn’t load more songs.") { paged.retry() } }
+                    }
                 }
             }
         }
@@ -280,6 +363,14 @@ private fun CollectionControls(
                 PlaylistFindField(query, onQueryChange, Modifier.weight(1f), placeholder = "Find in list")
             }
         }
+    }
+}
+
+@Composable
+private fun LoadError(message: String, onRetry: () -> Unit) {
+    Column(Modifier.fillMaxWidth().padding(24.dp), horizontalAlignment = Alignment.CenterHorizontally) {
+        Text(message, style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
+        TextButton(onClick = onRetry) { Text("Retry") }
     }
 }
 

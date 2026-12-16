@@ -17,6 +17,21 @@ import android.os.Looper
 import android.provider.Settings
 import android.widget.Toast
 import androidx.compose.animation.Crossfade
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.EnterTransition
+import androidx.compose.animation.ExitTransition
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.animation.core.Animatable
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Size
+import com.auralis.player.ui.components.AnimatedHeart
+import com.auralis.player.ui.components.AnimatedPlayPauseIcon
+import com.auralis.player.ui.theme.Motion
 import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.LinearEasing
 import androidx.compose.animation.core.RepeatMode
@@ -98,6 +113,7 @@ import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
+import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
@@ -158,6 +174,8 @@ import com.auralis.player.ui.components.glassTextFieldColors
 import com.auralis.player.ui.components.formatDuration
 import com.auralis.player.ui.screens.MusicScreensViewModel
 import kotlin.math.roundToInt
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.launch
 
@@ -184,7 +202,15 @@ fun NowPlayingScreen(
     onOpenArtist: (Long) -> Unit = {},
 ) {
     val model: MusicScreensViewModel = hiltViewModel()
-    val state by model.playerState.collectAsState()
+    // The playback position ticks twice a second while playing. [state] is the player state with the position
+    // zeroed, so this screen only recomposes when something else changes (song, play/pause, queue...); the live
+    // position is read through [positionProvider] by the progress bar and the synced lyrics alone, so only those
+    // recompose on a tick instead of the whole Now Playing screen.
+    val state by remember(model) {
+        model.playerState.map { it.copy(positionMs = 0L) }.distinctUntilChanged()
+    }.collectAsState(initial = model.playerState.value.copy(positionMs = 0L))
+    val livePlayerState = model.playerState.collectAsState()
+    val positionProvider: () -> Long = remember(livePlayerState) { { livePlayerState.value.positionMs } }
     val settings by model.appSettings.collectAsState(initial = AppSettings())
     val isRtl = LocalLayoutDirection.current == LayoutDirection.Rtl
     val song = state.currentSong
@@ -256,7 +282,7 @@ fun NowPlayingScreen(
                         if (showingLyrics) {
                             LyricsPanel(
                                 lyrics = lyrics,
-                                positionMs = state.positionMs,
+                                positionMs = positionProvider,
                                 isFinding = isFindingLyrics,
                                 feedback = lyricsFeedback,
                                 onEdit = { showLyricsEditor = true },
@@ -265,7 +291,7 @@ fun NowPlayingScreen(
                                 },
                             )
                         } else {
-                            ArtworkPage(song, state.isPlaying, motion, model, isRtl)
+                            ArtworkPage(song, state.currentIndex, state.isPlaying, motion, model, isRtl)
                         }
                     }
                 }
@@ -283,7 +309,7 @@ fun NowPlayingScreen(
                 )
                 Spacer(Modifier.height(if (compact) 8.dp else 18.dp))
                 ProgressSection(
-                    positionMs = state.positionMs,
+                    position = positionProvider,
                     durationMs = state.durationMs,
                     motion = motion,
                     showRemaining = settings.showRemainingTime,
@@ -411,7 +437,7 @@ private fun PlayerHandle(onBack: () -> Unit, handleColor: Color) {
 // --- Cover / lyrics --------------------------------------------------------
 
 @Composable
-private fun ArtworkPage(song: Song, isPlaying: Boolean, motion: Boolean, model: MusicScreensViewModel, isRtl: Boolean) {
+private fun ArtworkPage(song: Song, trackIndex: Int, isPlaying: Boolean, motion: Boolean, model: MusicScreensViewModel, isRtl: Boolean) {
     BoxWithConstraints(Modifier.fillMaxSize().padding(horizontal = 28.dp), contentAlignment = Alignment.Center) {
         val side = min(maxWidth, maxHeight).coerceAtLeast(96.dp)
         // Like Apple Music, the cover relaxes slightly while paused.
@@ -451,9 +477,23 @@ private fun ArtworkPage(song: Song, isPlaying: Boolean, motion: Boolean, model: 
                     )
                 },
         ) {
-            // Cross-fades when the artwork changes; tracks of one album share a cover and do not flicker.
-            Crossfade(targetState = song.artworkUri, animationSpec = tween(if (motion) 400 else 0), label = "cover") { uri ->
-                ArtworkImage(uri, Modifier.fillMaxSize(), targetSize = side, shape = shape)
+            // Next / previous: the new cover slides in from the direction of travel while the old one fades away.
+            // Keyed on the song id, so toggling a favorite (which changes the Song object) never replays it.
+            AnimatedContent(
+                targetState = song to trackIndex,
+                contentKey = { it.first.id },
+                transitionSpec = {
+                    if (!motion) {
+                        EnterTransition.None togetherWith ExitTransition.None
+                    } else {
+                        val sign = if (targetState.second >= initialState.second) 1 else -1
+                        (fadeIn(Motion.enter(Motion.Medium)) + slideInHorizontally(Motion.enter(Motion.Medium)) { sign * it / 6 }) togetherWith
+                            (fadeOut(Motion.exit(Motion.Short)) + slideOutHorizontally(Motion.exit(Motion.Short)) { -sign * it / 6 })
+                    }
+                },
+                label = "cover",
+            ) { (shownSong, _) ->
+                ArtworkImage(shownSong.artworkUri, Modifier.fillMaxSize(), targetSize = side, shape = shape)
             }
         }
     }
@@ -462,14 +502,15 @@ private fun ArtworkPage(song: Song, isPlaying: Boolean, motion: Boolean, model: 
 @Composable
 private fun LyricsPanel(
     lyrics: String?,
-    positionMs: Long,
+    positionMs: () -> Long,
     isFinding: Boolean,
     feedback: LyricsFeedback,
     onEdit: () -> Unit,
     onFind: () -> Unit,
 ) {
     val lines = remember(lyrics) { lyrics?.let(LrcParser::parse).orEmpty() }
-    val currentLine = lines.indexOfLast { it.timeMs <= positionMs }
+    val currentLineState = remember(lines) { derivedStateOf { lines.indexOfLast { it.timeMs <= positionMs() } } }
+    val currentLine by currentLineState
     val listState = rememberLazyListState()
     LaunchedEffect(currentLine) {
         if (currentLine >= 0) listState.animateScrollToItem((currentLine - 2).coerceAtLeast(0))
@@ -517,13 +558,20 @@ private fun LyricsPanel(
                         contentPadding = PaddingValues(vertical = 24.dp),
                     ) {
                         itemsIndexed(lines, key = { index, line -> "${line.timeMs}_$index" }) { index, line ->
+                            val active = index == currentLine
+                            val lineColor by animateColorAsState(
+                                if (active) OnArt else OnArtMuted.copy(alpha = 0.72f),
+                                tween(250),
+                                label = "lyricColor",
+                            )
+                            val lineSize by animateFloatAsState(if (active) 23f else 19f, tween(250), label = "lyricSize")
                             Text(
                                 text = line.text.ifBlank { " " },
                                 modifier = Modifier.fillMaxWidth().padding(horizontal = 8.dp, vertical = 10.dp),
-                                color = if (index == currentLine) OnArt else OnArtMuted.copy(alpha = 0.72f),
-                                fontSize = if (index == currentLine) 23.sp else 19.sp,
-                                lineHeight = if (index == currentLine) 31.sp else 27.sp,
-                                fontWeight = if (index == currentLine) FontWeight.SemiBold else FontWeight.Normal,
+                                color = lineColor,
+                                fontSize = lineSize.sp,
+                                lineHeight = (lineSize + 8f).sp,
+                                fontWeight = if (active) FontWeight.SemiBold else FontWeight.Normal,
                                 textAlign = TextAlign.Center,
                             )
                         }
@@ -634,7 +682,6 @@ private fun TrackInfoRow(
     val scope = rememberCoroutineScope()
     val isFavorite by remember(song.id) { model.repository.observeIsFavorite(song.id) }
         .collectAsState(initial = song.isFavorite)
-    val heartTint by animateColorAsState(if (isFavorite) HeartColor else OnArt, tween(if (motion) 200 else 0), label = "heart")
 
     // Title -> the album stored on the track; artist -> that album's album-artist (the only artists
     // that have a page), so a "Artist ft. Guest" credit still opens the right artist.
@@ -700,11 +747,12 @@ private fun TrackInfoRow(
             motion = motion,
             modifier = Modifier.size(40.dp).clip(CircleShape).background(ButtonFill),
         ) {
-            Icon(
-                if (isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+            AnimatedHeart(
+                isFavorite = isFavorite,
                 contentDescription = null,
-                tint = heartTint,
-                modifier = Modifier.size(22.dp),
+                activeTint = HeartColor,
+                inactiveTint = OnArt,
+                iconModifier = Modifier.size(22.dp),
             )
         }
         Spacer(Modifier.width(12.dp))
@@ -750,7 +798,7 @@ private fun TrackInfoRow(
 
 @Composable
 private fun ProgressSection(
-    positionMs: Long,
+    position: () -> Long,
     durationMs: Long,
     motion: Boolean,
     showRemaining: Boolean,
@@ -758,6 +806,7 @@ private fun ProgressSection(
     onSeek: (Long) -> Unit,
 ) {
     var dragFraction by remember { mutableStateOf<Float?>(null) }
+    val positionMs = position()
     val fraction = if (durationMs > 0L) (positionMs.toFloat() / durationMs).coerceIn(0f, 1f) else 0f
     val shownMs = dragFraction?.let { (it * durationMs).toLong() } ?: positionMs
 
@@ -805,6 +854,14 @@ private fun GlassSlider(
     val latestCommit by rememberUpdatedState(onCommit)
     val latestCancel by rememberUpdatedState(onCancel)
     val shown = (dragFraction ?: fraction).coerceIn(0f, 1f)
+    // The played part glides toward each new playback position instead of stepping with every tick. It only
+    // ever chases the real position (a seek back or a new track snaps), so it can never run ahead of playback.
+    val glide = remember { Animatable(fraction.coerceIn(0f, 1f)) }
+    LaunchedEffect(fraction, motion) {
+        val target = fraction.coerceIn(0f, 1f)
+        if (!motion || target < glide.value) glide.snapTo(target)
+        else glide.animateTo(target, tween(250, easing = LinearEasing))
+    }
     val trackHeight by animateDpAsState(
         targetValue = if (dragFraction != null) 10.dp else 6.dp,
         animationSpec = tween(if (motion) 150 else 0),
@@ -858,8 +915,22 @@ private fun GlassSlider(
                 },
             contentAlignment = Alignment.CenterStart,
         ) {
-            Box(Modifier.fillMaxWidth().height(trackHeight).clip(CircleShape).background(OnArtTrack))
-            Box(Modifier.fillMaxWidth(shown).height(trackHeight).clip(CircleShape).background(OnArt))
+            Box(
+                Modifier
+                    .fillMaxWidth()
+                    .height(trackHeight)
+                    .clip(CircleShape)
+                    .background(OnArtTrack)
+                    .drawBehind {
+                        // Drawn here, not composed, so the glide repaints this bar only.
+                        val filled = (dragFraction ?: glide.value).coerceIn(0f, 1f)
+                        drawRoundRect(
+                            color = OnArt,
+                            size = Size(size.width * filled, size.height),
+                            cornerRadius = CornerRadius(size.height / 2f, size.height / 2f),
+                        )
+                    },
+            )
         }
     }
 }
@@ -905,14 +976,12 @@ private fun TransportControls(state: NowPlayingUiState, model: MusicScreensViewM
                 motion = motion,
                 modifier = Modifier.size(playSize),
             ) {
-                Crossfade(targetState = state.isPlaying, animationSpec = tween(if (motion) 180 else 0), label = "playPause") { playing ->
-                    Icon(
-                        if (playing) Icons.Default.Pause else Icons.Default.PlayArrow,
-                        contentDescription = null,
-                        tint = OnArt,
-                        modifier = Modifier.size(playSize * 0.85f),
-                    )
-                }
+                AnimatedPlayPauseIcon(
+                    isPlaying = state.showsPause,
+                    contentDescription = null,
+                    tint = OnArt,
+                    modifier = Modifier.size(playSize * 0.85f),
+                )
             }
             PressableIcon(
                 onClick = { model.player.skipNext() },

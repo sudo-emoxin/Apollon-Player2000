@@ -12,7 +12,12 @@ import androidx.lifecycle.viewModelScope
 import com.auralis.player.audio.EqualizerController
 import com.auralis.player.domain.model.Album
 import com.auralis.player.domain.model.Artist
-import com.auralis.player.domain.model.DailyMix
+import androidx.paging.PagingData
+import com.auralis.player.domain.model.CollectionCounts
+import com.auralis.player.domain.model.CollectionKind
+import com.auralis.player.domain.model.HomeDaily
+import kotlinx.coroutines.ExperimentalCoroutinesApi
+import kotlinx.coroutines.flow.filterNotNull
 import com.auralis.player.domain.model.Song
 import com.auralis.player.data.lyrics.LyricsLookup
 import com.auralis.player.data.lyrics.LyricsLookupResult
@@ -45,6 +50,8 @@ import com.auralis.player.settings.DuplicateHandlingMode
 import com.auralis.player.ui.screens.playlists.PlaylistLibrarySort
 import dagger.hilt.android.lifecycle.HiltViewModel
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.FlowPreview
+import kotlinx.coroutines.flow.debounce
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.MutableStateFlow
@@ -82,6 +89,8 @@ class MusicScreensViewModel @Inject constructor(
     // database query and row mapping. A collector that arrives later gets the latest list straight away.
     private val shareWhileObserved = SharingStarted.WhileSubscribed(5_000)
     val allSongs = repository.observeAllSongs().shareIn(viewModelScope, shareWhileObserved, replay = 1)
+    /** Library's songs: no playback statistics, so playing a track does not emit. */
+    val librarySongs = repository.observeLibrarySongs().shareIn(viewModelScope, shareWhileObserved, replay = 1)
     val albums = repository.observeAlbums().shareIn(viewModelScope, shareWhileObserved, replay = 1)
     val recentAlbums = repository.observeRecentAlbums(12)
     val artists = repository.observeArtists().shareIn(viewModelScope, shareWhileObserved, replay = 1)
@@ -93,11 +102,17 @@ class MusicScreensViewModel @Inject constructor(
     val recentlyAdded = repository.observeRecentlyAddedSongs(12)
     val mostPlayed = repository.observeMostPlayedSongs(12)
 
-    // The three automatic playlists, uncapped: the Playlists tab and their pages show every track.
-    // They read the same song rows as the library (no copies) and re-emit whenever a like or a play changes them.
-    val favoriteSongsAll = repository.observeFavoriteSongs(Int.MAX_VALUE)
-    val recentlyPlayedAll = repository.observeRecentlyPlayedSongs(Int.MAX_VALUE)
-    val mostPlayedAll = repository.observeMostPlayedSongs(Int.MAX_VALUE)
+    // The three automatic playlists: counts for the overview, pages and whole-collection reads for their pages.
+    /** The Playlists overview shows only these counts; the songs are read when a collection is opened or played. */
+    val collectionCounts: Flow<CollectionCounts> = repository.observeCollectionCounts()
+
+    /** One collection page by page; the screen caches it in its own scope and collects it lifecycle-aware. */
+    fun pagedCollection(kind: CollectionKind, queries: Flow<String>): Flow<PagingData<Song>> =
+        repository.pagedCollection(kind, queries)
+
+    /** The whole collection in display order, read when a play action runs (never used for display). */
+    suspend fun collectionSongs(kind: CollectionKind, query: String = ""): List<Song> =
+        repository.collectionSongs(kind, query)
 
     /** The Playlists tab's sort, kept in DataStore so it survives leaving the tab and restarting the app. */
     val playlistLibrarySort: Flow<PlaylistLibrarySort> = settings.playlistLibrarySort.map { saved ->
@@ -115,6 +130,7 @@ class MusicScreensViewModel @Inject constructor(
 
     /** Newest-first play history, one entry per song; Home folds it into albums for "Recently Played". */
     val recentHistory = repository.observeRecentlyPlayedSongs(HOME_RECENT_HISTORY_SONGS)
+        .shareIn(viewModelScope, shareWhileObserved, replay = 1) // Home and dailyMix both read it: one query.
 
     private val _todaysMusicVisible = MutableStateFlow(TODAYS_MUSIC_PAGE_SIZE)
 
@@ -149,32 +165,30 @@ class MusicScreensViewModel @Inject constructor(
      */
     val favoriteAlbums: Flow<List<Album>> = combine(
         albums,
-        allSongs,
-        repository.observeSavedSongIds(),
+        repository.observeAlbumSongStats(),
         dayKey.flatMapLatest {
             repository.observeAlbumRecentPlays(System.currentTimeMillis() - FAVORITE_WINDOW_DAYS * 86_400_000L)
         },
-    ) { albumList, songs, savedSongIds, recentPlays ->
+    ) { albumList, songStats, recentPlays ->
         val eligible = albumList.filter { it.trackCount > 0 }.associateBy { it.id }
-        val saved = savedSongIds.toHashSet()
-        val songsByAlbum = songs.groupBy { it.albumId }
+        val statsByAlbum = songStats.associateBy { it.albumId }
         val recentByAlbum = recentPlays.associateBy { it.albumId }
         val signals = eligible.values.map { album ->
-            val tracks = songsByAlbum[album.id].orEmpty()
+            val stats = statsByAlbum[album.id]
             val recent = recentByAlbum[album.id]
             AlbumSignals(
                 albumId = album.id,
                 isAlbumFavorite = album.isFavorite,
-                favoriteSongs = tracks.count { it.isFavorite },
-                playlistSongs = tracks.count { it.id in saved },
+                favoriteSongs = stats?.favoriteSongs ?: 0,
+                playlistSongs = stats?.playlistSongs ?: 0,
                 recentPlays = recent?.plays ?: 0,
                 recentDays = recent?.days ?: 0,
-                totalPlays = tracks.sumOf { it.playCount },
-                lastPlayedAt = tracks.maxOfOrNull { it.lastPlayedAt ?: 0L } ?: 0L,
+                totalPlays = stats?.totalPlays ?: 0,
+                lastPlayedAt = stats?.lastPlayedAt ?: 0L,
             )
         }
         rankFavoriteAlbumIds(signals, HOME_FAVORITE_ALBUMS).mapNotNull(eligible::get)
-    }.flowOn(Dispatchers.Default)
+    }.flowOn(Dispatchers.Default).distinctUntilChanged()
 
     /**
      * "Today's Suggestions" albums and "Today's Music" songs. The albums and the day's first page of
@@ -186,53 +200,56 @@ class MusicScreensViewModel @Inject constructor(
      * library is empty; a pick that has lost items (a folder was removed) or that a growing
      * library could now fill further is redone.
      */
-    val dailyMix: Flow<DailyMix> = combine(
-        combine(allSongs, albums, recentHistory) { songs, albumList, history -> Triple(songs, albumList, history) },
+    private val dailyPlan: Flow<Pair<List<Album>, List<Long>>> = combine(
+        combine(repository.observeAvailableSongIds(), albums) { ids, albumList -> ids to albumList },
         settings.dailyPicks,
         dayKey,
-        scanProgress,
-    ) { library, stored, today, scan ->
-        DailyInputs(library.first, library.second, library.third, stored, today, scan.isScanning)
-    }.transform { input ->
-        val songsById = input.songs.associateBy { it.id }
-        val albumsById = input.albums.filter { it.trackCount > 0 }.associateBy { it.id }
-        val wantAlbums = minOf(DAILY_ALBUM_COUNT, albumsById.size)
-        val wantSongs = minOf(DAILY_SONG_COUNT, songsById.size)
-        val storedToday = input.stored.takeIf { it.dayKey == input.today }
+        scanProgress.map { it.isScanning }.distinctUntilChanged(),
+    ) { library, stored, today, scanning ->
+        // Play history is read only when picks are made, so playing a song does not redo any of this.
+        val songIds = library.first.toHashSet()
+        val albumsById = library.second.filter { it.trackCount > 0 }.associateBy { it.id }
+        val storedToday = stored.takeIf { it.dayKey == today }
         val albumPicks = storedToday?.albumIds.orEmpty().mapNotNull(albumsById::get)
-        val firstPage = storedToday?.songIds.orEmpty().distinct().mapNotNull(songsById::get)
-        val complete = storedToday != null && albumPicks.size >= wantAlbums && firstPage.size >= wantSongs
-        if (complete || input.scanning || songsById.isEmpty()) {
-            // Until the day's first page has been picked nothing is shown, so a half-scanned
-            // library cannot flash a first page that is then replaced.
-            val songs = if (storedToday == null) {
-                emptyList<Song>()
-            } else {
-                orderedDailyIds(firstPage.map { it.id }, songsById.keys, input.today).mapNotNull(songsById::get)
-            }
-            emit(DailyMix(albumPicks, songs))
-        } else {
-            // Saving makes the stored picks emit again, which then lands in the branch above.
+        val firstPage = storedToday?.songIds.orEmpty().distinct().filter { it in songIds }
+        val complete = storedToday != null &&
+            albumPicks.size >= minOf(DAILY_ALBUM_COUNT, albumsById.size) &&
+            firstPage.size >= minOf(DAILY_SONG_COUNT, songIds.size)
+        // Explicitly typed: with a bare `null` in the first branch Kotlin inferred the lambda's result as `Nothing?`.
+        val plan: Pair<List<Album>, List<Long>>? = if (!complete && !scanning && songIds.isNotEmpty()) {
+            // Saving makes the stored picks emit again, which then completes the plan.
             settings.saveDailyPicks(
                 DailyPicks(
-                    dayKey = input.today,
+                    dayKey = today,
                     albumIds = pickDailyIds(
                         candidates = albumsById.keys,
                         count = DAILY_ALBUM_COUNT,
-                        dayKey = input.today,
+                        dayKey = today,
                         salt = DAILY_ALBUM_SALT,
-                        avoid = recentAlbumIds(input.history, HOME_RECENT_ITEMS).toSet(),
+                        avoid = recentAlbumIds(recentHistory.first(), HOME_RECENT_ITEMS).toSet(),
                     ),
-                    songIds = pickDailyIds(
-                        candidates = songsById.keys,
-                        count = DAILY_SONG_COUNT,
-                        dayKey = input.today,
-                        salt = DAILY_SONG_SALT,
-                    ),
+                    songIds = pickDailyIds(songIds, DAILY_SONG_COUNT, today, DAILY_SONG_SALT),
                 ),
             )
+            null
+        } else {
+            // Nothing is listed until the day's first page exists, so a half-scanned library cannot flash one.
+            albumPicks to if (storedToday == null) emptyList() else orderedDailyIds(firstPage, songIds, today)
         }
-    }.flowOn(Dispatchers.Default)
+        plan
+    }.filterNotNull().distinctUntilChanged().flowOn(Dispatchers.Default)
+
+    /** Only the songs currently shown are loaded as objects. */
+    @OptIn(ExperimentalCoroutinesApi::class)
+    val dailyMix: Flow<HomeDaily> = combine(dailyPlan, _todaysMusicVisible) { plan, visible -> plan to visible }
+        .flatMapLatest { (plan, visible) ->
+            val (albumPicks, ids) = plan
+            val shown = ids.take(visible)
+            repository.observeSongsByIds(shown).map { songs ->
+                val byId = songs.associateBy { it.id }
+                HomeDaily(albumPicks, shown.mapNotNull(byId::get), ids.size)
+            }
+        }.distinctUntilChanged().flowOn(Dispatchers.Default)
 
     val albumId: Long = savedStateHandle.get<Long>(AlbumDetailViewModel.ALBUM_ID_ARG) ?: -1L
     val artistId: Long = savedStateHandle.get<Long>(ArtistDetailViewModel.ARTIST_ID_ARG) ?: -1L
@@ -247,12 +264,18 @@ class MusicScreensViewModel @Inject constructor(
     val playlistEntries = repository.observePlaylistEntries(playlistId)
 
     private val searchQuery = MutableStateFlow("")
-    // A blank query never shows results (Search shows its history instead), so it skips the database:
-    // LIKE '%%' matched everything and loaded up to 200 songs, 50 albums and every artist whenever the
-    // screen was opened or cleared.
-    val searchSongs = searchQuery.flatMapLatest { if (it.isBlank()) flowOf(emptyList<Song>()) else repository.searchSongs(it) }
-    val searchAlbums = searchQuery.flatMapLatest { if (it.isBlank()) flowOf(emptyList<Album>()) else repository.searchAlbums(it) }
-    val searchArtists = searchQuery.flatMapLatest { if (it.isBlank()) flowOf(emptyList<Artist>()) else repository.searchArtists(it) }
+    // A blank query never shows results (Search shows its history instead), so it never touches the database.
+    // The text follows the typing after a short pause instead of filtering on every keystroke. A blank query and the
+    // first character are not delayed, so clearing the field and starting a search respond at once.
+    @OptIn(FlowPreview::class)
+    private val searchResultsQuery: Flow<String> = searchQuery
+        .debounce { query: String -> if (query.length <= 1) 0L else SEARCH_DEBOUNCE_MS }
+        .distinctUntilChanged()
+    // The repository reads the library's text once per visit and re-filters it per (debounced) text, cancelling the
+    // previous filter, so the flatMapLatest-per-query pattern is no longer needed here. Blank gives an empty list.
+    val searchSongs = repository.searchSongs(searchResultsQuery)
+    val searchAlbums = repository.searchAlbums(searchResultsQuery)
+    val searchArtists = repository.searchArtists(searchResultsQuery)
 
     fun search(query: String) { searchQuery.value = query }
     fun rememberSearch(query: String) { viewModelScope.launch { settings.rememberSearch(query) } }
@@ -266,14 +289,14 @@ class MusicScreensViewModel @Inject constructor(
     fun playNext(song: Song) { viewModelScope.launch { player.enqueue(song, playNext = true) } }
     fun addToQueue(song: Song) { viewModelScope.launch { player.enqueue(song, playNext = false) } }
     /** Appends [songs] to the end of the queue, in order. */
-    fun addAllToQueue(songs: List<Song>) { viewModelScope.launch { songs.forEach { player.enqueue(it, playNext = false) } } }
+    fun addAllToQueue(songs: List<Song>) { viewModelScope.launch { player.enqueueAll(songs, playNext = false) } }
     /** Inserts [songs] right after the current track, keeping their order. With an empty queue they simply start playing, in order. */
     fun playAllNext(songs: List<Song>) {
         viewModelScope.launch {
             // enqueue() starts a song on its own when nothing is queued, which would put the last of
             // [songs] first when inserting in reverse; start the whole list in order instead.
             if (player.uiState.value.queue.isEmpty()) player.playQueue(songs, 0)
-            else songs.asReversed().forEach { player.enqueue(it, playNext = true) }
+            else player.enqueueAll(songs, playNext = true)
         }
     }
     /** The tracks of [albumId] in track order, read once. The album menus only know the album, not its songs. */
@@ -363,7 +386,7 @@ class MusicScreensViewModel @Inject constructor(
     fun addSongsToPlaylist(targetPlaylistId: Long, songIds: List<Long>, playlistName: String) {
         if (songIds.isEmpty()) return
         viewModelScope.launch {
-            songIds.forEach { repository.addSongToPlaylist(targetPlaylistId, it) }
+            repository.addSongsToPlaylist(targetPlaylistId, songIds)
             val message = if (songIds.size == 1) "Added to $playlistName" else "Added ${songIds.size} songs to $playlistName"
             Toast.makeText(context, message, Toast.LENGTH_SHORT).show()
         }
@@ -456,6 +479,8 @@ class MusicScreensViewModel @Inject constructor(
 object AlbumDetailViewModel { const val ALBUM_ID_ARG = "albumId" }
 object ArtistDetailViewModel { const val ARTIST_ID_ARG = "artistId" }
 object PlaylistDetailViewModel { const val PLAYLIST_ID_ARG = "playlistId" }
+
+private const val SEARCH_DEBOUNCE_MS = 150L
 
 /** Everything [MusicScreensViewModel.dailyMix] needs to decide whether today's picks are valid. */
 private data class DailyInputs(

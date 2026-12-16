@@ -8,6 +8,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.ui.graphics.toArgb
 import androidx.compose.ui.platform.LocalContext
 import com.auralis.player.settings.AppSettings
@@ -75,10 +76,13 @@ fun AuralisTheme(
         )
     }
 
-    MaterialTheme(
-        colorScheme = colorScheme,
-        typography = AuralisTypography,
-        shapes = AuralisShapes,
-        content = content,
-    )
+    val animationsEnabled = rememberAnimationsEnabled()
+    CompositionLocalProvider(LocalAnimationsEnabled provides animationsEnabled) {
+        MaterialTheme(
+            colorScheme = colorScheme,
+            typography = AuralisTypography,
+            shapes = AuralisShapes,
+            content = content,
+        )
+    }
 }

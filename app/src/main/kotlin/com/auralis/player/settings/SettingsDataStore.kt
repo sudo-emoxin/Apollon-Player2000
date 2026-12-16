@@ -12,6 +12,7 @@ import com.auralis.player.audio.EqualizerModel
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.flow.Flow
 import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.first
 import kotlinx.coroutines.flow.map
 import javax.inject.Inject
 import javax.inject.Singleton
@@ -55,6 +56,7 @@ class SettingsDataStore @Inject constructor(
         val QUEUE_POSITION = longPreferencesKey("queue_position")
         val QUEUE_SHUFFLE = booleanPreferencesKey("queue_shuffle")
         val QUEUE_REPEAT = intPreferencesKey("queue_repeat")
+        val QUEUE_REVISION = longPreferencesKey("queue_revision")
         val DAILY_PICKS_DAY = stringPreferencesKey("daily_picks_day")
         val DAILY_ALBUM_IDS = stringPreferencesKey("daily_album_ids")
         val DAILY_SONG_IDS = stringPreferencesKey("daily_song_ids")
@@ -128,14 +130,22 @@ class SettingsDataStore @Inject constructor(
         context.settingsDataStore.edit { it.remove(Keys.SEARCH_HISTORY) }
     }
 
-    val playbackSnapshot: Flow<PlaybackSnapshot> = context.settingsDataStore.data.map { prefs ->
-        PlaybackSnapshot(
-            songIds = prefs[Keys.QUEUE_IDS]?.split(",")?.mapNotNull { it.trim().toLongOrNull() }.orEmpty(),
+    /** Index, position and modes of the saved queue, plus the queue revision they belong to. */
+    val playbackState: Flow<PlaybackState> = context.settingsDataStore.data.map { prefs ->
+        PlaybackState(
             index = prefs[Keys.QUEUE_INDEX] ?: 0,
             positionMs = prefs[Keys.QUEUE_POSITION] ?: 0L,
             shuffleEnabled = prefs[Keys.QUEUE_SHUFFLE] ?: false,
             repeatMode = prefs[Keys.QUEUE_REPEAT] ?: 0,
+            revision = prefs[Keys.QUEUE_REVISION] ?: 0L,
         )
+    }
+
+    /** The queue as older versions saved it here (comma-separated ids); read only by the one-time migration. */
+    suspend fun legacyQueueIds(): String? = context.settingsDataStore.data.first()[Keys.QUEUE_IDS]
+
+    suspend fun removeLegacyQueue() {
+        context.settingsDataStore.edit { it.remove(Keys.QUEUE_IDS) }
     }
 
     val dailyPicks: Flow<DailyPicks> = context.settingsDataStore.data.map { prefs ->
@@ -155,25 +165,14 @@ class SettingsDataStore @Inject constructor(
         }
     }
 
-    suspend fun savePlaybackSnapshot(snapshot: PlaybackSnapshot) {
-        context.settingsDataStore.edit {
-            it[Keys.QUEUE_IDS] = snapshot.songIds.joinToString(",")
-            it[Keys.QUEUE_INDEX] = snapshot.index
-            it[Keys.QUEUE_POSITION] = snapshot.positionMs
-            it[Keys.QUEUE_SHUFFLE] = snapshot.shuffleEnabled
-            it[Keys.QUEUE_REPEAT] = snapshot.repeatMode
-        }
-    }
-
-    /**
-     * The cheap periodic checkpoint while playing: only the current index and position change, so the
-     * (potentially thousands of ids long) queue string is not rebuilt and rewritten every few seconds.
-     * Queue, shuffle and repeat changes still go through [savePlaybackSnapshot].
-     */
-    suspend fun savePlaybackPosition(index: Int, positionMs: Long) {
+    /** Index, position and modes for queue [revision]; the song ids live in QueueStore, never here. */
+    suspend fun savePlaybackState(index: Int, positionMs: Long, shuffleEnabled: Boolean, repeatMode: Int, revision: Long) {
         context.settingsDataStore.edit {
             it[Keys.QUEUE_INDEX] = index
             it[Keys.QUEUE_POSITION] = positionMs
+            it[Keys.QUEUE_SHUFFLE] = shuffleEnabled
+            it[Keys.QUEUE_REPEAT] = repeatMode
+            it[Keys.QUEUE_REVISION] = revision
         }
     }
 

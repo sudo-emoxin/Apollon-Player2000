@@ -12,7 +12,7 @@ class SmartCollectionTest {
         id = id, documentId = "d$id", folderId = 1L, title = title, artistId = null, artistName = artist,
         albumId = null, albumTitle = album, genreId = null, composer = null, year = null,
         trackNumber = null, totalTracks = null, discNumber = 1, totalDiscs = null,
-        durationMs = 1000L, isFavorite = false, playCount = 0, lastPlayedAt = null,
+        durationMs = 1000L, isFavorite = false,
     )
 
     @Test

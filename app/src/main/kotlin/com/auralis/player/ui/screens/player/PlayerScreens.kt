@@ -8,12 +8,16 @@ import android.content.Context
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.background
 import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.Crossfade
+import com.auralis.player.ui.components.AnimatedPlayPauseIcon
+import com.auralis.player.ui.theme.Motion
 import androidx.compose.animation.core.tween
 import androidx.compose.runtime.produceState
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.lerp
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -53,6 +57,7 @@ import androidx.compose.runtime.remember
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import androidx.mediarouter.app.MediaRouteButton
@@ -129,15 +134,25 @@ fun MiniPlayer(onOpenNowPlaying: () -> Unit) {
             ) {
                 ArtworkImage(song.artworkUri, Modifier.size(44.dp), targetSize = 44.dp, shape = RoundedCornerShape(10.dp))
                 Spacer(Modifier.width(10.dp))
-                Column(Modifier.weight(1f)) {
-                    Text(song.title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
-                    Text(song.artistName ?: "Unknown artist", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = content.copy(alpha = 0.78f))
+                Crossfade(
+                    targetState = song.title to song.artistName,
+                    animationSpec = tween(Motion.Short),
+                    modifier = Modifier.weight(1f),
+                    label = "miniTrackInfo",
+                ) { (title, artist) ->
+                    Column {
+                        Text(title, maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.titleSmall)
+                        Text(artist ?: "Unknown artist", maxLines = 1, overflow = TextOverflow.Ellipsis, style = MaterialTheme.typography.bodySmall, color = content.copy(alpha = 0.78f))
+                    }
                 }
                 GlassToolbarButton(onClick = { model.player.skipPrevious() }, enabled = canPrevious, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Default.SkipPrevious, contentDescription = stringResource(com.auralis.player.R.string.np_previous))
                 }
                 GlassToolbarButton(onClick = { model.player.togglePlayPause() }, modifier = Modifier.size(40.dp)) {
-                    Icon(if (state.isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow, contentDescription = stringResource(com.auralis.player.R.string.np_play_pause))
+                    AnimatedPlayPauseIcon(
+                        isPlaying = state.showsPause,
+                        contentDescription = stringResource(com.auralis.player.R.string.np_play_pause),
+                    )
                 }
                 GlassToolbarButton(onClick = { model.player.skipNext() }, enabled = state.hasNext, modifier = Modifier.size(40.dp)) {
                     Icon(Icons.Default.SkipNext, contentDescription = stringResource(com.auralis.player.R.string.np_next))
@@ -190,9 +205,14 @@ internal fun <T> ChoiceDialog(title: String, choices: List<Pair<String, T>>, onD
 }
 
 @Composable
-fun QueueScreen(onBack: () -> Unit, onOpenAlbum: (Long) -> Unit = {}, onOpenArtist: (Long) -> Unit = {}) {
+fun QueueScreen(onBack: () -> Unit, onOpenAlbum: (Long) -> Unit = {}, onOpenArtist: (Long) -> Unit = {}, bottomInset: Dp = 0.dp) {
     val model: MusicScreensViewModel = hiltViewModel()
-    val state by model.playerState.collectAsState()
+    // The queue never shows the playback position, so it collects the player state with the position zeroed (the same
+    // approach as the mini player and Now Playing). With the live position in it, this whole list recomposed
+    // twice a second for as long as music was playing.
+    val state by remember(model) {
+        model.playerState.map { it.copy(positionMs = 0L) }.distinctUntilChanged()
+    }.collectAsState(initial = model.playerState.value.copy(positionMs = 0L))
     var playlistTarget by remember { mutableStateOf<PlaylistTarget?>(null) }
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(
@@ -202,10 +222,10 @@ fun QueueScreen(onBack: () -> Unit, onOpenAlbum: (Long) -> Unit = {}, onOpenArti
             action = { GlassTextButton(onClick = { model.player.clearQueue() }, enabled = state.queue.isNotEmpty()) { Text("Clear") } },
         )
         if (state.queue.isEmpty()) {
-            EmptyState("Queue is empty", "Choose a song from your library to start listening.")
+            EmptyState("Queue is empty", "Choose a song from your library to start listening.", Modifier.padding(bottom = bottomInset))
         } else {
-            LazyColumn(Modifier.fillMaxSize()) {
-                itemsIndexed(state.queue, key = { index, song -> "${song.id}_$index" }) { index, song ->
+            LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomInset)) {
+                itemsIndexed(state.queue, key = { index, song -> "${song.id}_$index" }, contentType = { _, _ -> "song" }) { index, song ->
                     val isCurrent = index == state.currentIndex
                     MenuSongRow(
                         song = song,

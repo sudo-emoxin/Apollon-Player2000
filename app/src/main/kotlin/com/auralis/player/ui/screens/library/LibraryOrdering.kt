@@ -7,6 +7,7 @@ import com.auralis.player.domain.util.releaseSortKey
 import com.auralis.player.settings.AlbumSort
 import com.auralis.player.settings.ArtistSort
 import com.auralis.player.settings.SongSort
+import java.text.CollationKey
 import java.text.Collator
 import java.util.Locale
 
@@ -23,17 +24,27 @@ const val UNKNOWN_GENRE = "\u0000unknown-genre"
 
 // --- Comparators -------------------------------------------------------------
 
-private fun textComparator(collator: Collator = Collator.getInstance()): Comparator<String?> =
-    Comparator { a, b ->
-        val x = a?.trim().orEmpty()
-        val y = b?.trim().orEmpty()
-        when {
-            x.isEmpty() && y.isEmpty() -> 0
-            x.isEmpty() -> 1
-            y.isEmpty() -> -1
-            else -> collator.compare(x, y)
-        }
+// Text sorts compare precomputed collation keys instead of calling Collator.compare (and trimming two strings)
+// on every one of the ~n*log(n) comparisons: each string's key is built once, then keys are compared bytewise.
+// The order is exactly the Collator's (CollationKey ordering is defined to match Collator.compare), but a
+// 10,000-song sort - run on the main thread whenever the song list changes - does far less work.
+
+/** The collation key of [text], or null when it is blank or missing (such values always sort last). */
+private fun sortKey(collator: Collator, text: String?): CollationKey? =
+    text?.trim()?.takeIf { it.isNotEmpty() }?.let(collator::getCollationKey)
+
+private val keyComparator: Comparator<CollationKey?> = Comparator { a, b ->
+    when {
+        a == null && b == null -> 0
+        a == null -> 1
+        b == null -> -1
+        else -> a.compareTo(b)
     }
+}
+
+private class SongKeys(val song: Song, val title: CollationKey?, val artist: CollationKey?, val album: CollationKey?)
+private class AlbumKeys(val album: Album, val title: CollationKey?, val artist: CollationKey?)
+private class ArtistKeys(val artist: Artist, val name: CollationKey?)
 
 /** ISO-like keys ("2017" < "2017-07" < "2017-07-27") ascending, null last. */
 private val releaseKeyComparator: Comparator<String?> = Comparator { a, b ->
@@ -51,64 +62,110 @@ private fun yearKey(year: Int?): String? =
 // --- Sorting -----------------------------------------------------------------
 
 fun sortSongs(songs: List<Song>, sort: SongSort, albums: List<Album>): List<Song> {
-    val text = textComparator()
-    val byTitle = Comparator<Song> { a, b -> text.compare(a.title, b.title) }
-    val byArtist = Comparator<Song> { a, b -> text.compare(a.artistName, b.artistName) }
-    return when (sort) {
-        SongSort.TITLE -> songs.sortedWith(byTitle)
-        SongSort.ARTIST -> songs.sortedWith(byArtist.then(byTitle))
-        SongSort.ALBUM -> songs.sortedWith(
-            Comparator<Song> { a, b -> text.compare(a.albumTitle, b.albumTitle) }
-                .then(compareBy<Song> { it.discNumber })
-                .then(compareBy<Song, Int?>(nullsLast<Int>()) { it.trackNumber })
+    if (sort == SongSort.DATE_ADDED) return songs.sortedByDescending { it.dateAdded }
+    if (sort == SongSort.DURATION) return songs.sortedBy { it.durationMs }
+    val collator = Collator.getInstance()
+    val needArtist = sort == SongSort.ARTIST || sort == SongSort.YEAR
+    val needAlbum = sort == SongSort.ALBUM
+    val keyed = songs.map { song ->
+        SongKeys(
+            song = song,
+            title = sortKey(collator, song.title),
+            artist = if (needArtist) sortKey(collator, song.artistName) else null,
+            album = if (needAlbum) sortKey(collator, song.albumTitle) else null,
+        )
+    }
+    val byTitle = Comparator<SongKeys> { a, b -> keyComparator.compare(a.title, b.title) }
+    val byArtist = Comparator<SongKeys> { a, b -> keyComparator.compare(a.artist, b.artist) }
+    val sorted = when (sort) {
+        SongSort.TITLE -> keyed.sortedWith(byTitle)
+        SongSort.ARTIST -> keyed.sortedWith(byArtist.then(byTitle))
+        SongSort.ALBUM -> keyed.sortedWith(
+            Comparator<SongKeys> { a, b -> keyComparator.compare(a.album, b.album) }
+                .then(compareBy<SongKeys> { it.song.discNumber })
+                .then(compareBy<SongKeys, Int?>(nullsLast<Int>()) { it.song.trackNumber })
                 .then(byTitle),
         )
-        SongSort.DATE_ADDED -> songs.sortedByDescending { it.dateAdded }
-        SongSort.DURATION -> songs.sortedBy { it.durationMs }
         SongSort.YEAR -> {
             // The album's full release date is more precise (and keeps an album together) than a track's year tag.
             val albumKeys = albums.associate { it.id to it.releaseSortKey }
             fun key(song: Song): String? = song.albumId?.let(albumKeys::get) ?: yearKey(song.year)
-            songs.sortedWith(
-                Comparator<Song> { a, b -> releaseKeyComparator.compare(key(a), key(b)) }
+            keyed.sortedWith(
+                Comparator<SongKeys> { a, b -> releaseKeyComparator.compare(key(a.song), key(b.song)) }
                     .then(byArtist)
                     .then(byTitle),
             )
         }
+        else -> keyed
     }
+    return sorted.map { it.song }
 }
 
 fun sortAlbums(albums: List<Album>, sort: AlbumSort, artistNameOf: (Album) -> String?): List<Album> {
-    val text = textComparator()
-    val byTitle = Comparator<Album> { a, b -> text.compare(a.title, b.title) }
-    val byArtist = Comparator<Album> { a, b -> text.compare(artistNameOf(a), artistNameOf(b)) }
-    val byRelease = Comparator<Album> { a, b -> releaseKeyComparator.compare(a.releaseSortKey, b.releaseSortKey) }
-    return when (sort) {
-        AlbumSort.TITLE -> albums.sortedWith(byTitle)
-        AlbumSort.ARTIST -> albums.sortedWith(byArtist.then(byRelease).then(byTitle))
-        AlbumSort.YEAR -> albums.sortedWith(byRelease.then(byArtist).then(byTitle))
-        AlbumSort.RECENT -> albums.sortedByDescending { it.dateAdded }
-        AlbumSort.FAVORITES -> albums.sortedWith(compareByDescending<Album> { it.isFavorite }.then(byTitle))
+    if (sort == AlbumSort.RECENT) return albums.sortedByDescending { it.dateAdded }
+    val collator = Collator.getInstance()
+    val needArtist = sort == AlbumSort.ARTIST || sort == AlbumSort.YEAR
+    val keyed = albums.map { album ->
+        AlbumKeys(album, sortKey(collator, album.title), if (needArtist) sortKey(collator, artistNameOf(album)) else null)
     }
+    val byTitle = Comparator<AlbumKeys> { a, b -> keyComparator.compare(a.title, b.title) }
+    val byArtist = Comparator<AlbumKeys> { a, b -> keyComparator.compare(a.artist, b.artist) }
+    val byRelease = Comparator<AlbumKeys> { a, b -> releaseKeyComparator.compare(a.album.releaseSortKey, b.album.releaseSortKey) }
+    val sorted = when (sort) {
+        AlbumSort.TITLE -> keyed.sortedWith(byTitle)
+        AlbumSort.ARTIST -> keyed.sortedWith(byArtist.then(byRelease).then(byTitle))
+        AlbumSort.YEAR -> keyed.sortedWith(byRelease.then(byArtist).then(byTitle))
+        AlbumSort.FAVORITES -> keyed.sortedWith(compareByDescending<AlbumKeys> { it.album.isFavorite }.then(byTitle))
+        else -> keyed
+    }
+    return sorted.map { it.album }
 }
 
 fun sortArtists(artists: List<Artist>, sort: ArtistSort, albums: List<Album>): List<Artist> {
-    val text = textComparator()
-    val byName = Comparator<Artist> { a, b -> text.compare(a.name, b.name) }
-    return when (sort) {
-        ArtistSort.NAME -> artists.sortedWith(byName)
-        ArtistSort.FAVORITES -> artists.sortedWith(compareByDescending<Artist> { it.isFavorite }.then(byName))
+    val collator = Collator.getInstance()
+    val keyed = artists.map { ArtistKeys(it, sortKey(collator, it.name)) }
+    val byName = Comparator<ArtistKeys> { a, b -> keyComparator.compare(a.name, b.name) }
+    val sorted = when (sort) {
+        ArtistSort.NAME -> keyed.sortedWith(byName)
+        ArtistSort.FAVORITES -> keyed.sortedWith(compareByDescending<ArtistKeys> { it.artist.isFavorite }.then(byName))
         ArtistSort.YEAR -> {
             // An artist's "release year" is the date of their earliest album.
             val earliest: Map<Long, String?> = albums
                 .filter { it.albumArtistId != null }
                 .groupBy { it.albumArtistId!! }
                 .mapValues { (_, list) -> list.mapNotNull { it.releaseSortKey }.minOrNull() }
-            artists.sortedWith(
-                Comparator<Artist> { a, b -> releaseKeyComparator.compare(earliest[a.id], earliest[b.id]) }.then(byName),
+            keyed.sortedWith(
+                Comparator<ArtistKeys> { a, b -> releaseKeyComparator.compare(earliest[a.artist.id], earliest[b.artist.id]) }.then(byName),
             )
         }
     }
+    return sorted.map { it.artist }
+}
+
+// --- Change detection ---------------------------------------------------------
+
+/**
+ * A fingerprint of every Song field that sorting, grouping, the genre filter or the A-Z index read. Two lists with the
+ * same fingerprint sort, group and index identically, so the Library can skip that work when a list differs only in
+ * things like favorite flags, play counts or last-played times (which change on every track start).
+ */
+fun librarySongsSignature(songs: List<Song>): Long {
+    var h = songs.size.toLong()
+    for (s in songs) {
+        h = h * 31 + s.id
+        h = h * 31 + s.title.hashCode()
+        h = h * 31 + (s.artistName?.hashCode() ?: 0)
+        h = h * 31 + (s.artistId ?: 0L)
+        h = h * 31 + (s.albumTitle?.hashCode() ?: 0)
+        h = h * 31 + (s.albumId ?: 0L)
+        h = h * 31 + (s.genreName?.hashCode() ?: 0)
+        h = h * 31 + (s.year ?: 0)
+        h = h * 31 + (s.trackNumber ?: 0)
+        h = h * 31 + s.discNumber
+        h = h * 31 + s.dateAdded
+        h = h * 31 + s.durationMs
+    }
+    return h
 }
 
 // --- Genres ------------------------------------------------------------------

@@ -7,20 +7,25 @@ import androidx.room.Query
 import com.auralis.player.data.local.entity.AlbumEntity
 import kotlinx.coroutines.flow.Flow
 
+/** The text of one album that a search looks at. */
+data class AlbumSearchRow(val id: Long, val title: String, val artistName: String?)
+
 @Dao
 interface AlbumDao {
 
     @Query("SELECT * FROM albums ORDER BY title ASC")
     fun observeAll(): Flow<List<AlbumEntity>>
 
-    /** Matches the album title or its album artist's name. [query] must have LIKE wildcards pre-escaped with a backslash. */
+    /** The text a search matches (title or album artist name), in the order results are shown. Matching is in Kotlin. */
     @Query(
-        "SELECT albums.* FROM albums LEFT JOIN artists ON artists.id = albums.albumArtistId " +
-            "WHERE albums.title LIKE '%' || :query || '%' ESCAPE '\\' " +
-            "OR artists.name LIKE '%' || :query || '%' ESCAPE '\\' " +
-            "ORDER BY albums.title ASC LIMIT 50",
+        "SELECT albums.id AS id, albums.title AS title, artists.name AS artistName FROM albums " +
+            "LEFT JOIN artists ON artists.id = albums.albumArtistId ORDER BY albums.title ASC, albums.id ASC",
     )
-    fun search(query: String): Flow<List<AlbumEntity>>
+    fun observeSearchRows(): Flow<List<AlbumSearchRow>>
+
+    /** For at most a few dozen ids at a time. */
+    @Query("SELECT * FROM albums WHERE id IN (:ids)")
+    fun observeByIds(ids: List<Long>): Flow<List<AlbumEntity>>
 
     @Query("SELECT COUNT(*) FROM albums")
     fun observeCount(): Flow<Int>

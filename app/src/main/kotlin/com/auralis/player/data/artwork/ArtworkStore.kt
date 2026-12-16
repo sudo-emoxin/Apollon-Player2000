@@ -55,6 +55,8 @@ class ArtworkStore @Inject constructor(
             path
         } catch (e: Exception) {
             null
+        } catch (e: OutOfMemoryError) {
+            null // A huge embedded cover must not take the scan down.
         }
     }
 

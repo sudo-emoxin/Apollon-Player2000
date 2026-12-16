@@ -18,7 +18,7 @@ class AlbumStatsTest {
         id = 1L, documentId = "d", folderId = 1L, title = "t", artistId = null, artistName = null,
         albumId = 1L, albumTitle = null, genreId = null, composer = null, year = null,
         trackNumber = null, totalTracks = null, discNumber = 1, totalDiscs = null,
-        durationMs = durationMs, isFavorite = false, playCount = 0, lastPlayedAt = null,
+        durationMs = durationMs, isFavorite = false,
     )
 
     @Test

@@ -22,6 +22,7 @@ import androidx.compose.foundation.lazy.grid.LazyVerticalGrid
 import androidx.compose.foundation.lazy.grid.items
 import androidx.compose.foundation.lazy.grid.rememberLazyGridState
 import androidx.compose.foundation.lazy.items
+import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.material.icons.Icons
@@ -36,6 +37,14 @@ import androidx.compose.material3.PrimaryTabRow
 import androidx.compose.material3.Tab
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.foundation.border
+import kotlinx.coroutines.delay
+import androidx.compose.runtime.SideEffect
+import androidx.compose.runtime.produceState
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.withContext
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -47,6 +56,7 @@ import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.stringResource
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.auralis.player.R
@@ -65,14 +75,22 @@ import com.auralis.player.ui.screens.MenuSongRow
 import com.auralis.player.ui.screens.MusicScreensViewModel
 import com.auralis.player.ui.screens.PlaylistTarget
 import com.auralis.player.ui.screens.PlaylistTargetDialog
+import com.auralis.player.ui.theme.Motion
+import androidx.compose.animation.Crossfade
+import androidx.compose.animation.core.tween
 import kotlinx.coroutines.launch
 
+/**
+ * The Library: a pinned header, tab strip and controls above one scrolling list per tab. The lists run
+ * behind the floating mini player and glass bottom bar; [bottomInset] (their height) is each list's end
+ * padding, so the last row can always be scrolled fully into view.
+ */
 @Composable
-fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
+fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, bottomInset: Dp = 0.dp) {
     val model: MusicScreensViewModel = hiltViewModel()
-    val songs by model.allSongs.collectAsState(initial = emptyList())
-    val albums by model.albums.collectAsState(initial = emptyList())
-    val artists by model.artists.collectAsState(initial = emptyList())
+    val songs by model.librarySongs.collectAsStateWithLifecycle(initialValue = emptyList())
+    val albums by model.albums.collectAsStateWithLifecycle(initialValue = emptyList())
+    val artists by model.artists.collectAsStateWithLifecycle(initialValue = emptyList())
     val settings by model.appSettings.collectAsState(initial = AppSettings())
     val artistNames = remember(artists) { artists.associate { it.id to it.name } }
     val unknownArtist = stringResource(R.string.library_unknown_artist)
@@ -87,6 +105,13 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
 
     val songsState: LazyListState = rememberLazyListState()
     val albumsState: LazyGridState = rememberLazyGridState()
+    var jumpedAlbumId by remember { mutableStateOf<Long?>(null) }
+    LaunchedEffect(jumpedAlbumId) {
+        if (jumpedAlbumId != null) {
+            delay(1_500)
+            jumpedAlbumId = null
+        }
+    }
     val artistsState: LazyListState = rememberLazyListState()
     ScrollResetEffect(Destination.Library.route) {
         songsState.scrollToItem(0)
@@ -95,10 +120,14 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
     }
 
     // Genres come from the songs' real tags; albums and artists inherit the genres of their songs.
-    val genreNames = remember(songs) { genreDisplayNames(songs) }
-    val albumGenres = remember(songs) { albumGenreMap(songs) }
-    val artistGenres = remember(songs, albums) { artistGenreMap(songs, albums) }
-    val songChoices = remember(songs, genreNames) { genreChoices(songs.map(::songGenreSet), genreNames) }
+    // Sorting, grouping and the genre maps are the expensive part (10,000 songs) and run on the main thread, and the song
+    // list is re-emitted on every track start (play count) and every heart tap. They are therefore keyed on a fingerprint of
+    // the fields they read, not on the list instance; the rows shown are still always the newest Song objects.
+    val songsSignature = remember(songs) { librarySongsSignature(songs) }
+    val genreNames = remember(songsSignature) { genreDisplayNames(songs) }
+    val albumGenres = remember(songsSignature) { albumGenreMap(songs) }
+    val artistGenres = remember(songsSignature, albums) { artistGenreMap(songs, albums) }
+    val songChoices = remember(songsSignature, genreNames) { genreChoices(songs.map(::songGenreSet), genreNames) }
     val albumChoices = remember(albums, albumGenres, genreNames) {
         genreChoices(albums.map { albumGenres[it.id].orEmpty() }, genreNames)
     }
@@ -110,8 +139,32 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
     val activeAlbumGenre = albumGenre?.takeIf(albumChoices::accepts)
     val activeArtistGenre = artistGenre?.takeIf(artistChoices::accepts)
 
-    val visibleSongs = remember(songs, albums, settings.songSort, activeSongGenre) {
-        sortSongs(filterSongsByGenre(songs, activeSongGenre), settings.songSort, albums)
+    // Sorting up to thousands of songs runs off the main thread. Order and A-Z index are produced together so their
+    // positions always match; null only until the first result is ready.
+    val songOrder by produceState<SongOrder?>(null, songsSignature, albums, settings.songSort, activeSongGenre) {
+        val sort = settings.songSort
+        val genre = activeSongGenre
+        value = withContext(Dispatchers.Default) {
+            val sorted = sortSongs(filterSongsByGenre(songs, genre), sort, albums)
+            SongOrder(
+                ids = sorted.map { it.id },
+                index = songIndexText(sort)?.let { textOf -> buildAlphabetIndex(sorted, textOf) },
+                key = "$sort|$genre",
+            )
+        }
+    }
+    val visibleSongs = remember(songs, songOrder) {
+        val byId = songs.associateBy { it.id }
+        songOrder?.ids?.mapNotNull(byId::get).orEmpty()
+    }
+    // A new sort or genre starts at the top; without this the keyed list follows the old first row to its new place.
+    var shownSongOrder by rememberSaveable { mutableStateOf("") }
+    SideEffect {
+        val key = songOrder?.key ?: return@SideEffect
+        if (key != shownSongOrder) {
+            if (shownSongOrder.isNotEmpty()) songsState.requestScrollToItem(0)
+            shownSongOrder = key
+        }
     }
     val visibleAlbums = remember(albums, albumGenres, artistNames, settings.albumSort, activeAlbumGenre) {
         sortAlbums(filterAlbumsByGenre(albums, albumGenres, activeAlbumGenre), settings.albumSort) { album ->
@@ -124,9 +177,7 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
 
     // A-Z side index per tab: built from the list exactly as displayed (after sorting and the genre
     // filter), and only while the sort is alphabetical by the field the letters come from.
-    val songIndex = remember(visibleSongs, settings.songSort) {
-        songIndexText(settings.songSort)?.let { textOf -> buildAlphabetIndex(visibleSongs, textOf) }
-    }
+    val songIndex = songOrder?.index
     val albumIndex = remember(visibleAlbums, artistNames, settings.albumSort) {
         albumIndexText(settings.albumSort) { album -> album.albumArtistId?.let(artistNames::get) }
             ?.let { textOf -> buildAlphabetIndex(visibleAlbums, textOf) }
@@ -147,9 +198,17 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
     Column(Modifier.fillMaxSize()) {
         ScreenHeader(stringResource(R.string.nav_library))
         GlassSegmentedTabs(labels = tabs, selectedIndex = selectedTab, onSelect = { selectedTab = it })
-        when (selectedTab) {
+        // Songs / Albums / Artists cross-fade. Each tab keeps its own scroll state, so nothing is lost.
+        Crossfade(
+            targetState = selectedTab,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            animationSpec = tween(Motion.Short),
+            label = "libraryTab",
+        ) { tab ->
+        Column(Modifier.fillMaxSize()) {
+        when (tab) {
             0 -> if (songs.isEmpty()) {
-                EmptyState("Nothing here yet", "Add a music folder from Settings.")
+                EmptyState("Nothing here yet", "Add a music folder from Settings.", Modifier.padding(bottom = bottomInset))
             } else {
                 val sortEntries = listOf(
                     MenuEntry(SongSort.TITLE, stringResource(R.string.lib_sort_az)),
@@ -167,24 +226,26 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                     genreSelected = activeSongGenre,
                     onGenreSelect = { songGenre = it; scope.launch { songsState.scrollToItem(0) } },
                 )
-                if (visibleSongs.isEmpty()) {
-                    NoMatches()
-                } else {
+                if (songOrder != null && visibleSongs.isEmpty()) {
+                    NoMatches(bottomInset)
+                } else if (visibleSongs.isNotEmpty()) {
                     IndexedListBox(
                         index = songIndex,
+                        bottomInset = bottomInset,
                         firstVisibleItem = { songsState.firstVisibleItemIndex },
+                        canScrollForward = { songsState.canScrollForward },
                         onJump = { position, animate ->
                             scope.launch {
                                 if (animate) songsState.animateScrollToItem(position) else songsState.scrollToItem(position)
                             }
                         },
                     ) { endPadding ->
-                        LazyColumn(Modifier.fillMaxSize(), state = songsState, contentPadding = PaddingValues(end = endPadding)) {
-                            items(visibleSongs, key = { it.id }) { song ->
+                        LazyColumn(Modifier.fillMaxSize(), state = songsState, contentPadding = PaddingValues(end = endPadding, bottom = bottomInset)) {
+                            itemsIndexed(visibleSongs, key = { _, song -> song.id }, contentType = { _, _ -> "song" }) { songIndex, song ->
                                 MenuSongRow(
                                     song,
                                     model,
-                                    onPlay = { model.play(visibleSongs, visibleSongs.indexOf(song)) },
+                                    onPlay = { model.play(visibleSongs, songIndex) },
                                     onAddToPlaylist = { playlistTarget = it },
                                     onOpenArtist = onOpenArtist,
                                     onOpenAlbum = onOpenAlbum,
@@ -195,7 +256,7 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                 }
             }
             1 -> if (albums.isEmpty()) {
-                EmptyState("No albums yet", "Albums appear here after your music is scanned.")
+                EmptyState("No albums yet", "Albums appear here after your music is scanned.", Modifier.padding(bottom = bottomInset))
             } else {
                 val sortEntries = listOf(
                     MenuEntry(AlbumSort.TITLE, stringResource(R.string.lib_sort_az)),
@@ -213,12 +274,20 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                     onGenreSelect = { albumGenre = it; scope.launch { albumsState.scrollToItem(0) } },
                 )
                 if (visibleAlbums.isEmpty()) {
-                    NoMatches()
+                    NoMatches(bottomInset)
                 } else {
                     IndexedListBox(
                         index = albumIndex,
+                        bottomInset = bottomInset,
                         firstVisibleItem = { albumsState.firstVisibleItemIndex },
+                        canScrollForward = { albumsState.canScrollForward },
+                        itemsPerRow = {
+                            val visible = albumsState.layoutInfo.visibleItemsInfo
+                            visible.count { it.row == visible.firstOrNull()?.row }.coerceAtLeast(1)
+                        },
                         onJump = { position, animate ->
+                            // The target may sit mid-row, so it is outlined briefly.
+                            jumpedAlbumId = visibleAlbums.getOrNull(position)?.id
                             scope.launch {
                                 if (animate) albumsState.animateScrollToItem(position) else albumsState.scrollToItem(position)
                             }
@@ -228,11 +297,14 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                             columns = GridCells.Adaptive(150.dp),
                             state = albumsState,
                             modifier = Modifier.fillMaxSize(),
-                            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp + endPadding, bottom = 12.dp),
+                            contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp + endPadding, bottom = 12.dp + bottomInset),
                             horizontalArrangement = Arrangement.spacedBy(16.dp),
                             verticalArrangement = Arrangement.spacedBy(20.dp),
                         ) {
-                            items(visibleAlbums, key = { it.id }) { album ->
+                            items(visibleAlbums, key = { it.id }, contentType = { "album" }) { album ->
+                                Box(
+                                    if (album.id == jumpedAlbumId) Modifier.border(2.dp, MaterialTheme.colorScheme.primary) else Modifier,
+                                ) {
                                 AlbumCard(
                                     album,
                                     artistName = album.albumArtistId?.let(artistNames::get) ?: unknownArtist,
@@ -241,13 +313,14 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                                     onAddToPlaylist = { playlistTarget = it },
                                     onOpenArtist = onOpenArtist,
                                 )
+                                }
                             }
                         }
                     }
                 }
             }
             else -> if (artists.isEmpty()) {
-                EmptyState("No artists yet", "Artists appear here after your music is scanned.")
+                EmptyState("No artists yet", "Artists appear here after your music is scanned.", Modifier.padding(bottom = bottomInset))
             } else {
                 // For artists "Artist" and "A-Z" would be the same order, so there is a single entry.
                 val sortEntries = listOf(
@@ -264,19 +337,21 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                     onGenreSelect = { artistGenre = it; scope.launch { artistsState.scrollToItem(0) } },
                 )
                 if (visibleArtists.isEmpty()) {
-                    NoMatches()
+                    NoMatches(bottomInset)
                 } else {
                     IndexedListBox(
                         index = artistIndex,
+                        bottomInset = bottomInset,
                         firstVisibleItem = { artistsState.firstVisibleItemIndex },
+                        canScrollForward = { artistsState.canScrollForward },
                         onJump = { position, animate ->
                             scope.launch {
                                 if (animate) artistsState.animateScrollToItem(position) else artistsState.scrollToItem(position)
                             }
                         },
                     ) { endPadding ->
-                        LazyColumn(Modifier.fillMaxSize(), state = artistsState, contentPadding = PaddingValues(end = endPadding)) {
-                            items(visibleArtists, key = { it.id }) { artist ->
+                        LazyColumn(Modifier.fillMaxSize(), state = artistsState, contentPadding = PaddingValues(end = endPadding, bottom = bottomInset)) {
+                            items(visibleArtists, key = { it.id }, contentType = { "artist" }) { artist ->
                                 ArtistRow(artist, onClick = { onOpenArtist(artist.id) }) {
                                     model.favoriteArtist(artist.id, artist.isFavorite)
                                 }
@@ -286,16 +361,24 @@ fun LibraryScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                 }
             }
         }
+        }
+        }
     }
     PlaylistTargetDialog(playlistTarget, model) { playlistTarget = null }
 }
 
 @Composable
-private fun NoMatches() {
-    EmptyState(stringResource(R.string.lib_no_matches_title), stringResource(R.string.lib_no_matches_body))
+private fun NoMatches(bottomInset: Dp) {
+    EmptyState(
+        stringResource(R.string.lib_no_matches_title),
+        stringResource(R.string.lib_no_matches_body),
+        Modifier.padding(bottom = bottomInset),
+    )
 }
 
 private data class MenuEntry<T>(val value: T, val label: String)
+
+private class SongOrder(val ids: List<Long>, val index: AlphabetIndex?, val key: String)
 
 /** The two controls above a Library list: Sort By and Genres. Scrolls sideways on narrow screens. */
 @Composable

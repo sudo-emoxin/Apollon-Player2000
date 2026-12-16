@@ -1,7 +1,13 @@
 package com.auralis.player.domain.model
 
+import com.auralis.player.data.local.dao.LibrarySongRow
 import com.auralis.player.data.local.dao.SongWithMetadata
 
+/**
+ * A song as the UI and player see it. Playback statistics (play count, last played) are deliberately not part of
+ * it: they live on the stored `SongEntity` and are read by dedicated queries where they are needed, so no list
+ * can carry a missing or made-up value.
+ */
 data class Song(
     val id: Long,
     val documentId: String,
@@ -20,8 +26,6 @@ data class Song(
     val totalDiscs: Int?,
     val durationMs: Long,
     val isFavorite: Boolean,
-    val playCount: Int,
-    val lastPlayedAt: Long?,
     /** Absolute path of the album cover file, or null. */
     val artworkUri: String? = null,
     val dateAdded: Long = 0L,
@@ -30,6 +34,15 @@ data class Song(
     val bitrateKbps: Int? = null,
     val sampleRateHz: Int? = null,
     val displayName: String? = null,
+)
+
+fun LibrarySongRow.toDomain(): Song = Song(
+    id = id, documentId = documentId, folderId = folderId, title = title, artistId = artistId,
+    artistName = artistName, albumId = albumId, albumTitle = albumTitle, genreId = genreId, composer = composer,
+    year = year, trackNumber = trackNumber, totalTracks = totalTracks, discNumber = discNumber,
+    totalDiscs = totalDiscs, durationMs = durationMs, isFavorite = isFavorite,
+    artworkUri = artworkUri, dateAdded = dateAdded, genreName = genreName, mimeType = mimeType,
+    bitrateKbps = bitrateKbps, sampleRateHz = sampleRateHz, displayName = displayName,
 )
 
 fun SongWithMetadata.toDomain(): Song = Song(
@@ -50,8 +63,6 @@ fun SongWithMetadata.toDomain(): Song = Song(
     totalDiscs = song.totalDiscs,
     durationMs = song.durationMs,
     isFavorite = song.isFavorite,
-    playCount = song.playCount,
-    lastPlayedAt = song.lastPlayedAt,
     artworkUri = artworkUri,
     dateAdded = song.dateAdded,
     genreName = genreName,

@@ -8,71 +8,46 @@ import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.compose.setContent
 import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.activity.viewModels
 import androidx.compose.animation.AnimatedVisibility
-import androidx.compose.animation.fadeIn
-import androidx.compose.animation.fadeOut
-import androidx.compose.animation.core.RepeatMode
-import androidx.compose.animation.core.animateFloat
-import androidx.compose.animation.core.infiniteRepeatable
-import androidx.compose.animation.core.rememberInfiniteTransition
+import androidx.compose.animation.EnterTransition
 import androidx.compose.animation.core.tween
-import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.fadeOut
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
-import androidx.compose.foundation.border
-import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
-import androidx.compose.foundation.layout.Column
-import androidx.compose.foundation.layout.Row
-import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
-import androidx.compose.foundation.layout.fillMaxWidth
-import androidx.compose.foundation.layout.height
-import androidx.compose.foundation.layout.padding
-import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.width
-import androidx.compose.foundation.shape.CircleShape
-import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.appcompat.app.AppCompatActivity
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.CompositionLocalProvider
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
-import androidx.compose.runtime.mutableStateOf
-import androidx.compose.runtime.remember
-import androidx.compose.runtime.setValue
 import androidx.compose.runtime.produceState
-import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
-import androidx.compose.ui.draw.clip
-import androidx.compose.ui.draw.shadow
-import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalContext
-import androidx.compose.ui.res.painterResource
-import androidx.compose.ui.text.font.FontWeight
-import androidx.compose.ui.text.style.TextAlign
-import androidx.compose.ui.unit.dp
-import androidx.compose.ui.unit.sp
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.net.Uri
 import kotlinx.coroutines.Dispatchers
-import kotlinx.coroutines.delay
 import kotlinx.coroutines.withContext
 import androidx.compose.material3.Surface
 import androidx.core.content.ContextCompat
 import androidx.hilt.navigation.compose.hiltViewModel
 import com.auralis.player.playback.PlayerController
 import com.auralis.player.settings.AppSettings
+import com.auralis.player.ui.components.AppLoadingScreen
 import com.auralis.player.ui.navigation.AuralisNavGraph
 import com.auralis.player.ui.theme.AuralisTheme
 import com.auralis.player.ui.theme.LocalCompactMode
 import dagger.hilt.android.AndroidEntryPoint
 import javax.inject.Inject
+
+/** How long the loading screen takes to fade out once the app is ready. */
+private const val LoadingFadeOutMillis = 300
 
 @AndroidEntryPoint
 class MainActivity : AppCompatActivity() {
@@ -80,22 +55,27 @@ class MainActivity : AppCompatActivity() {
     @Inject
     lateinit var playerController: PlayerController
 
+    private val startup: StartupViewModel by viewModels()
+
     override fun onCreate(savedInstanceState: Bundle?) {
+        // The manifest launches this Activity with a black starting theme, so the window is black (never
+        // white) until the first frame. From here on it runs with the app's regular theme, as before.
+        setTheme(R.style.Theme_Auralis)
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
 
-        // Fresh launch (not a rotation): put the last queue back, paused.
-        if (savedInstanceState == null) playerController.restoreLastSession()
+        // Fresh launch (not a rotation): put the last queue back, paused. The loading screen waits for it.
+        val sessionRestore = if (savedInstanceState == null) playerController.restoreLastSession() else null
+        startup.begin(sessionRestore)
 
         setContent {
-            var showSplash by remember { mutableStateOf(savedInstanceState == null) }
-            LaunchedEffect(Unit) {
-                delay(1900)
-                showSplash = false
-            }
-
             val settingsViewModel: SettingsBridgeViewModel = hiltViewModel()
-            val settings by settingsViewModel.settings.collectAsState(initial = AppSettings())
+            val loadedSettings by settingsViewModel.loaded.collectAsState()
+            val settings = loadedSettings ?: AppSettings()
+            val startupFinished by startup.isReady.collectAsState()
+            // Up until the database and saved session are ready AND the saved settings (theme, accent) are
+            // applied; it ends the moment they are, with no minimum time.
+            val loading = !startupFinished || loadedSettings == null
 
             RequestNotificationPermissionIfNeeded()
 
@@ -123,151 +103,19 @@ class MainActivity : AppCompatActivity() {
                             Surface(modifier = Modifier.fillMaxSize(), color = Color.Transparent) {
                                 AuralisNavGraph()
                             }
+                            // Opaque black from its first frame (the screen fades its own logo in), so the
+                            // app behind it can compose and load without ever showing through.
                             AnimatedVisibility(
-                                visible = showSplash,
-                                enter = fadeIn(animationSpec = tween(350)),
-                                exit = fadeOut(animationSpec = tween(500)),
+                                visible = loading,
+                                enter = EnterTransition.None,
+                                exit = fadeOut(animationSpec = tween(LoadingFadeOutMillis)),
                             ) {
-                                ApollonLoadingScreen()
+                                AppLoadingScreen()
                             }
                         }
                     }
                 }
             }
-        }
-    }
-}
-
-@Composable
-private fun ApollonLoadingScreen() {
-    val coral = Color(0xFFFF5364)
-    val backdrop = Brush.verticalGradient(
-        colors = listOf(Color(0xFF17121D), Color(0xFF0D0C12), Color(0xFF09090D)),
-    )
-
-    Box(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(backdrop),
-        contentAlignment = Alignment.Center,
-    ) {
-        Box(
-            modifier = Modifier
-                .size(300.dp)
-                .background(
-                    Brush.radialGradient(
-                        colors = listOf(coral.copy(alpha = 0.15f), Color.Transparent),
-                    ),
-                    CircleShape,
-                ),
-        )
-
-        Column(
-            modifier = Modifier
-                .fillMaxWidth()
-                .padding(horizontal = 32.dp),
-            horizontalAlignment = Alignment.CenterHorizontally,
-            verticalArrangement = Arrangement.Center,
-        ) {
-            Box(
-                modifier = Modifier
-                    .size(176.dp)
-                    .shadow(28.dp, RoundedCornerShape(42.dp), ambientColor = coral.copy(alpha = 0.28f))
-                    .clip(RoundedCornerShape(42.dp))
-                    .border(
-                        BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                        RoundedCornerShape(42.dp),
-                    ),
-                contentAlignment = Alignment.Center,
-            ) {
-                Image(
-                    painter = painterResource(id = R.drawable.ic_launcher_art),
-                    contentDescription = "Apollon Player logo",
-                    contentScale = ContentScale.Fit,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            }
-
-            Spacer(Modifier.height(30.dp))
-            androidx.compose.material3.Text(
-                text = "Apollon Player",
-                color = Color(0xFFF8F5FA),
-                fontSize = 29.sp,
-                fontWeight = FontWeight.SemiBold,
-                letterSpacing = 0.4.sp,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(10.dp))
-            androidx.compose.material3.Text(
-                text = "Your Music, My Way",
-                color = Color(0xFFB8AEBE),
-                fontSize = 10.sp,
-                fontWeight = FontWeight.Medium,
-                letterSpacing = 2.4.sp,
-                textAlign = TextAlign.Center,
-            )
-            Spacer(Modifier.height(28.dp))
-            LoadingEqualizer(color = coral)
-        }
-
-        Row(
-            modifier = Modifier
-                .align(Alignment.BottomCenter)
-                .padding(bottom = 34.dp),
-            verticalAlignment = Alignment.CenterVertically,
-        ) {
-            Box(
-                modifier = Modifier
-                    .width(26.dp)
-                    .height(1.dp)
-                    .background(Color.White.copy(alpha = 0.2f)),
-            )
-            androidx.compose.material3.Text(
-                text = "Made by HNDRX",
-                color = Color(0xFFB8AEBE),
-                fontSize = 12.sp,
-                letterSpacing = 1.1.sp,
-                modifier = Modifier.padding(horizontal = 12.dp),
-            )
-            Box(
-                modifier = Modifier
-                    .width(26.dp)
-                    .height(1.dp)
-                    .background(Color.White.copy(alpha = 0.2f)),
-            )
-        }
-    }
-}
-
-@Composable
-private fun LoadingEqualizer(color: Color) {
-    val transition = rememberInfiniteTransition(label = "splash-equalizer")
-    Row(
-        modifier = Modifier.height(34.dp),
-        horizontalArrangement = Arrangement.spacedBy(5.dp),
-        verticalAlignment = Alignment.CenterVertically,
-    ) {
-        repeat(5) { index ->
-            val level by transition.animateFloat(
-                initialValue = 0.22f,
-                targetValue = 1f,
-                animationSpec = infiniteRepeatable(
-                    animation = tween(durationMillis = 420 + index * 75, delayMillis = index * 65),
-                    repeatMode = RepeatMode.Reverse,
-                ),
-                label = "equalizer-bar-$index",
-            )
-            Box(
-                modifier = Modifier
-                    .width(4.dp)
-                    .height((8 + level * 24).dp)
-                    .clip(CircleShape)
-                    .background(
-                        Brush.verticalGradient(
-                            colors = listOf(Color(0xFFFFB06A), color),
-                        ),
-                    ),
-            )
         }
     }
 }

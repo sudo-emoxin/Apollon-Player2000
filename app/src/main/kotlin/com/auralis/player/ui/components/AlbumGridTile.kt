@@ -3,6 +3,10 @@ package com.auralis.player.ui.components
 import androidx.compose.foundation.background
 import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import androidx.compose.runtime.remember
+import com.auralis.player.ui.theme.pressScale
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -55,19 +59,25 @@ fun AlbumGridTile(
     menu: (@Composable () -> Unit)? = null,
     onFavorite: (() -> Unit)? = null,
 ) {
-    Column(modifier.clickable(onClick = onClick)) {
+    val interaction = remember { MutableInteractionSource() }
+    Column(
+        modifier
+            .pressScale(interaction)
+            .clickable(interactionSource = interaction, indication = LocalIndication.current, onClick = onClick),
+    ) {
         // The label sits at the physical bottom-right in every language, so the cover is laid out LTR.
         CompositionLocalProvider(LocalLayoutDirection provides LayoutDirection.Ltr) {
             Box(Modifier.fillMaxWidth().aspectRatio(1f)) {
                 ArtworkImage(album.artworkUri, Modifier.fillMaxSize(), targetSize = 220.dp, shape = RectangleShape)
                 if (onFavorite != null) {
                     GlassToolbarButton(onClick = onFavorite, modifier = Modifier.align(Alignment.TopEnd)) {
-                        Icon(
-                            if (album.isFavorite) Icons.Default.Favorite else Icons.Default.FavoriteBorder,
+                        AnimatedHeart(
+                            isFavorite = album.isFavorite,
                             contentDescription = stringResource(
                                 if (album.isFavorite) R.string.details_unfavorite_album else R.string.details_favorite_album,
                             ),
-                            tint = MaterialTheme.colorScheme.primary,
+                            activeTint = MaterialTheme.colorScheme.primary,
+                            inactiveTint = MaterialTheme.colorScheme.primary,
                         )
                     }
                 }

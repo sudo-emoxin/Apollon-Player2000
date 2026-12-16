@@ -26,8 +26,17 @@ import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
+import kotlinx.coroutines.flow.distinctUntilChanged
+import kotlinx.coroutines.flow.map
 import kotlinx.coroutines.launch
 import javax.inject.Inject
+
+private data class PlaybackSettings(
+    val crossfadeEnabled: Boolean,
+    val crossfadeMs: Long,
+    val pauseOnAudioBecomingNoisy: Boolean,
+    val replayGainEnabled: Boolean,
+)
 
 /**
  * Hosts the single ExoPlayer + MediaSession for the app's lifetime while
@@ -54,7 +63,9 @@ class PlaybackService : MediaSessionService() {
 
     private var mediaSession: MediaSession? = null
     private var crossfadeEngine: CrossfadeEngine? = null
-    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Default)
+    // Main: the player, its listeners and the audio effect are all main-thread objects, so the settings that drive
+    // them are applied there too (previously from Default, racing with the player listeners).
+    private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
     @Volatile private var crossfadeEnabled = false
     @Volatile private var crossfadeDurationMs = 8_000L
     @Volatile private var pauseOnAudioBecomingNoisy = true
@@ -132,15 +143,20 @@ class PlaybackService : MediaSessionService() {
         }
 
         serviceScope.launch {
-            settingsDataStore.settings.collect {
-                crossfadeEnabled = it.crossfadeEnabled
-                crossfadeDurationMs = it.crossfadeSeconds * 1_000L
-                pauseOnAudioBecomingNoisy = it.pauseOnAudioBecomingNoisy
-                replayGainEnabled = it.replayGainEnabled
-                if (!replayGainEnabled) replayGainGainDb = 0f
-                applyReplayGain()
-                crossfadeEngine?.onConfigurationChanged()
-            }
+            // Only the four playback settings matter here; any other setting write (theme, accent, search history)
+            // used to re-run the ReplayGain update and re-post a crossfade check for nothing.
+            settingsDataStore.settings
+                .map { PlaybackSettings(it.crossfadeEnabled, it.crossfadeSeconds * 1_000L, it.pauseOnAudioBecomingNoisy, it.replayGainEnabled) }
+                .distinctUntilChanged()
+                .collect {
+                    crossfadeEnabled = it.crossfadeEnabled
+                    crossfadeDurationMs = it.crossfadeMs
+                    pauseOnAudioBecomingNoisy = it.pauseOnAudioBecomingNoisy
+                    replayGainEnabled = it.replayGainEnabled
+                    if (!replayGainEnabled) replayGainGainDb = 0f
+                    applyReplayGain()
+                    crossfadeEngine?.onConfigurationChanged()
+                }
         }
         crossfadeEngine = CrossfadeEngine(
             playerA = player,

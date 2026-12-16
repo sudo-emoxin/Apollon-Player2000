@@ -4,7 +4,9 @@ import android.content.Context
 import android.net.Uri
 import android.provider.DocumentsContract
 import androidx.documentfile.provider.DocumentFile
+import androidx.room.withTransaction
 import com.auralis.player.data.artwork.ArtworkStore
+import com.auralis.player.data.local.AppDatabase
 import com.auralis.player.data.local.dao.AlbumDao
 import com.auralis.player.data.local.dao.DuplicateFingerprintDao
 import com.auralis.player.data.local.dao.ArtistDao
@@ -33,6 +35,8 @@ import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.async
 import kotlinx.coroutines.awaitAll
 import kotlinx.coroutines.coroutineScope
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.CoroutineDispatcher
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
@@ -57,6 +61,8 @@ data class ScanResult(
     val failed: Boolean = false,
 )
 
+private enum class ScanWrite { UNCHANGED, DUPLICATE, IMPORTED, UPDATED, UNREADABLE }
+
 private data class PreparedScanDocument(
     val discovered: DiscoveredDocument,
     val existingRow: SongFingerprintRow?,
@@ -76,6 +82,7 @@ class LibraryScanner @Inject constructor(
     private val musicFolderDao: MusicFolderDao,
     private val settingsDataStore: SettingsDataStore,
     private val artworkStore: ArtworkStore,
+    private val database: AppDatabase,
     @IoDispatcher private val ioDispatcher: CoroutineDispatcher,
 ) {
 
@@ -190,9 +197,12 @@ class LibraryScanner @Inject constructor(
         var processed = 0
         val seenDocumentIds = HashSet<String>()
         val artworkBackfillAttempted = HashSet<Long>()
+        val artworkAttempts = HashMap<Long, Int>()
         val progressThrottle = ScanProgressThrottle()
         val metadataSemaphore = Semaphore(METADATA_EXTRACTION_CONCURRENCY)
 
+        var skippedFolders = 0
+        var failedFiles = 0
         val walk = treeWalker.walk(
             treeUri = treeUri,
             rootDocumentId = rootDocumentId,
@@ -200,8 +210,10 @@ class LibraryScanner @Inject constructor(
             ignoredNames = appSettings.ignoredFolderNames,
             respectNoMedia = appSettings.respectNoMedia,
             enabledAudioFormats = appSettings.enabledAudioFormats,
+            onUnreadableFolder = { skippedFolders++ },
         )
         for (batch in walk.chunked(SCAN_BATCH_SIZE)) {
+            currentCoroutineContext().ensureActive()
             // Read the existing fingerprints in source order, then extract
             // metadata concurrently. All identity checks and Room writes stay
             // ordered below, so identical files in one batch still dedupe.
@@ -220,7 +232,9 @@ class LibraryScanner @Inject constructor(
                         val metadata = if (changed) {
                             metadataSemaphore.withPermit {
                                 val fallbackTitle = discovered.displayName.substringBeforeLast('.', discovered.displayName)
-                                metadataExtractor.extract(treeUri, discovered.documentId, fallbackTitle)
+                                awaitBlocking(METADATA_TIMEOUT_MS) {
+                                    metadataExtractor.extract(treeUri, discovered.documentId, fallbackTitle, includeArtwork = false)
+                                }
                             }
                         } else null
                         PreparedScanDocument(discovered, existingRow, metadata)
@@ -228,11 +242,13 @@ class LibraryScanner @Inject constructor(
                 }.awaitAll()
             }
 
-            for (candidate in prepared) {
+            // The database work of one batch: one transaction (see below) instead of a commit per statement.
+            val deferredAlbumCounts = HashSet<Long>()
+            suspend fun processOne(candidate: PreparedScanDocument): ScanWrite {
             val discovered = candidate.discovered
             val existingRow = candidate.existingRow
-            seenDocumentIds += discovered.documentId
-            processed++
+            // Seen even if its write fails, so it is never flagged missing because of that.
+            if (seenDocumentIds.add(discovered.documentId)) processed++
             if (progressThrottle.shouldEmit(processed, System.nanoTime() / 1_000_000L)) {
                 _progress.value = ScanProgress(
                     isScanning = true,
@@ -258,7 +274,7 @@ class LibraryScanner @Inject constructor(
                 cachedDuplicate
                     ?.takeIf { it.fileSize == discovered.size && it.lastModified == discovered.lastModified }
                     ?.contentHash
-                    ?: hashDocument(treeUri, discovered.documentId)
+                    ?: awaitBlocking(HASH_TIMEOUT_MS) { hashDocument(treeUri, discovered.documentId) }
             } else null
 
             val fingerprint = TrackFingerprint(
@@ -282,9 +298,12 @@ class LibraryScanner @Inject constructor(
                 },
             )
 
-            when (verdict) {
+            return when (verdict) {
                 is DuplicateVerdict.SkipUnchanged -> {
-                    unchanged++
+                    // A file that was marked missing and is back unchanged has to become visible again.
+                    if (songDao.markAvailable(discovered.documentId) > 0) {
+                        existingRow?.albumId?.let { deferredAlbumCounts += it }
+                    }
                     // Existing albums with no cover or no recorded release date used to stay that way
                     // forever because unchanged files bypass metadata reads. Read one file per album,
                     // once per scan. A blank release date records "looked, none found" so it is not retried.
@@ -292,29 +311,50 @@ class LibraryScanner @Inject constructor(
                     if (albumId != null && artworkBackfillAttempted.add(albumId)) {
                         val album = albumDao.findById(albumId)
                         if (album != null && (album.artworkUri == null || album.releaseDate == null)) {
-                            val extracted = metadataExtractor.extract(treeUri, discovered.documentId, discovered.displayName)
+                            val extracted = awaitBlocking(COVER_TIMEOUT_MS) { metadataExtractor.extract(treeUri, discovered.documentId, discovered.displayName) }
                             saveArtworkIfNeeded(albumId, extracted?.artworkBytes)
                             if (album.releaseDate == null && extracted != null) {
                                 albumDao.setReleaseDateIfBetter(albumId, extracted.releaseDate ?: "")
                             }
                         }
                     }
+                    ScanWrite.UNCHANGED
                 }
                 is DuplicateVerdict.SkipDuplicateContent -> {
-                    skippedDuplicates++
                     if (contentHash != null) {
                         duplicateFingerprintDao.upsert(
                             DuplicateFingerprintEntity(folder.id, discovered.documentId, discovered.size, discovered.lastModified, contentHash),
                         )
                     }
+                    ScanWrite.DUPLICATE
                 }
                 is DuplicateVerdict.Import -> {
-                    if (importOrUpdate(folder, discovered, fingerprint, existingSongId = null, metadata = candidate.metadata)) imported++
+                    if (importOrUpdate(folder, discovered, fingerprint, existingSongId = null, metadata = candidate.metadata, deferredAlbumCounts = deferredAlbumCounts, artworkAttempts = artworkAttempts)) ScanWrite.IMPORTED else ScanWrite.UNREADABLE
                 }
                 is DuplicateVerdict.UpdateMetadata -> {
-                    if (importOrUpdate(folder, discovered, fingerprint, existingSongId = verdict.songId, metadata = candidate.metadata)) updated++
+                    if (importOrUpdate(folder, discovered, fingerprint, existingSongId = verdict.songId, metadata = candidate.metadata, deferredAlbumCounts = deferredAlbumCounts, artworkAttempts = artworkAttempts)) ScanWrite.UPDATED else ScanWrite.UNREADABLE
                 }
             }
+            }
+            // One transaction per batch (one commit and one query notification), falling back to one per file
+            // when a write fails. Album counts are refreshed inside the same transaction.
+            val transaction: suspend (suspend () -> Unit) -> Unit = { block ->
+                val body: suspend () -> Unit = {
+                    deferredAlbumCounts.clear()
+                    block()
+                    for (albumId in deferredAlbumCounts) albumDao.updateCounts(albumId)
+                }
+                // Deep scan hashes whole files while processing, so it must not hold the write lock.
+                if (deepScan) body() else database.withTransaction { body() }
+            }
+            // Without a real transaction a batch cannot be rolled back and replayed, so deep scan goes file by file.
+            for (group in if (deepScan) prepared.map { listOf(it) } else listOf(prepared)) {
+                val outcome = writeIsolated(group, transaction) { processOne(it) }
+                imported += outcome.written.count { it == ScanWrite.IMPORTED }
+                updated += outcome.written.count { it == ScanWrite.UPDATED }
+                unchanged += outcome.written.count { it == ScanWrite.UNCHANGED }
+                skippedDuplicates += outcome.written.count { it == ScanWrite.DUPLICATE }
+                failedFiles += outcome.failed.size + outcome.written.count { it == ScanWrite.UNREADABLE }
             }
             // Publish the end of each batch even when the time/file threshold
             // was not reached, so small final batches are reflected promptly.
@@ -328,13 +368,21 @@ class LibraryScanner @Inject constructor(
 
         // If nothing at all was seen, the folder was probably unreadable
         // rather than genuinely emptied; don't flag the whole library missing.
-        val markedMissing = if (seenDocumentIds.isNotEmpty()) {
+        // Nothing is flagged missing when a subfolder could not be read: its files were simply not seen.
+        val markedMissing = if (seenDocumentIds.isNotEmpty() && skippedFolders == 0) {
             markMissingSongs(folder.id, seenDocumentIds)
             true
         } else {
             false
         }
         musicFolderDao.markScanned(folder.id, System.currentTimeMillis())
+        if (failedFiles > 0 || skippedFolders > 0) {
+            val message = "Scan skipped $failedFiles files and $skippedFolders folders that could not be read or saved."
+            android.util.Log.w("LibraryScanner", message)
+            withContext(kotlinx.coroutines.Dispatchers.Main) {
+                android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+            }
+        }
 
         return ScanResult(
             folderId = folder.id,
@@ -362,6 +410,8 @@ class LibraryScanner @Inject constructor(
         fingerprint: TrackFingerprint,
         existingSongId: Long?,
         metadata: ExtractedMetadata?,
+        deferredAlbumCounts: MutableSet<Long>? = null,
+        artworkAttempts: MutableMap<Long, Int>? = null,
     ): Boolean {
         metadata ?: return false
 
@@ -406,7 +456,7 @@ class LibraryScanner @Inject constructor(
             )
             songDao.update(refreshed)
             // A retag can move the song to a different album; refresh the old one too.
-            if (previousAlbumId != null && previousAlbumId != albumId) albumDao.updateCounts(previousAlbumId)
+            if (previousAlbumId != null && previousAlbumId != albumId) refreshAlbumCounts(previousAlbumId, deferredAlbumCounts)
         } else {
             val song = SongEntity(
                 documentId = fingerprint.documentId,
@@ -439,15 +489,46 @@ class LibraryScanner @Inject constructor(
         }
 
         if (albumId != null) {
-            albumDao.updateCounts(albumId)
+            refreshAlbumCounts(albumId, deferredAlbumCounts)
             metadata.releaseDate?.let { albumDao.setReleaseDateIfBetter(albumId, it) }
-            val albumArtwork = saveArtworkIfNeeded(albumId, metadata.artworkBytes)
+            val albumArtwork = saveArtworkLazily(albumId) {
+                metadata.artworkBytes ?: coverFromFile(folder, discovered, albumId, artworkAttempts)
+            }
                 ?: albumDao.findById(albumId)?.artworkUri
             if (albumArtwork != null && albumArtistId != null) {
                 artistDao.setArtworkIfMissing(albumArtistId, albumArtwork)
             }
         }
         return true
+    }
+
+    private suspend fun refreshAlbumCounts(albumId: Long, deferred: MutableSet<Long>?) {
+        if (deferred != null) deferred += albumId else albumDao.updateCounts(albumId)
+    }
+
+    /** Like [saveArtworkIfNeeded], but the cover is only read when the album still has none. */
+    private suspend fun saveArtworkLazily(albumId: Long, readCover: suspend () -> ByteArray?): String? {
+        val existing = albumDao.findById(albumId)?.artworkUri
+        if (existing != null) return existing
+        val bytes = readCover() ?: return null
+        val path = artworkStore.save(bytes) ?: return null
+        albumDao.setArtworkIfMissing(albumId, path)
+        return albumDao.findById(albumId)?.artworkUri ?: path
+    }
+
+    /** Reads the cover of [discovered]; during a scan at most [MAX_COVER_READS_PER_ALBUM] files per album are tried. */
+    private suspend fun coverFromFile(
+        folder: MusicFolderEntity,
+        discovered: DiscoveredDocument,
+        albumId: Long,
+        attempts: MutableMap<Long, Int>?,
+    ): ByteArray? {
+        if (attempts != null) {
+            val used = attempts[albumId] ?: 0
+            if (used >= MAX_COVER_READS_PER_ALBUM) return null
+            attempts[albumId] = used + 1
+        }
+        return awaitBlocking(COVER_TIMEOUT_MS) { metadataExtractor.extractArtwork(Uri.parse(folder.treeUri), discovered.documentId) }
     }
 
     private suspend fun saveArtworkIfNeeded(albumId: Long, bytes: ByteArray?): String? {
@@ -481,11 +562,14 @@ class LibraryScanner @Inject constructor(
 
     private fun hashDocument(treeUri: Uri, documentId: String): String? {
         val documentUri = DocumentsContract.buildDocumentUriUsingTree(treeUri, documentId)
+        val deadline = System.nanoTime() + HASH_TIMEOUT_MS * 1_000_000L
         return try {
             context.contentResolver.openInputStream(documentUri)?.use { input ->
                 val digest = MessageDigest.getInstance("SHA-256")
                 val buffer = ByteArray(64 * 1024)
                 while (true) {
+                    // Stops an abandoned (timed-out) hash from reading on indefinitely.
+                    if (System.nanoTime() > deadline) return@use null
                     val read = input.read(buffer)
                     if (read == -1) break
                     digest.update(buffer, 0, read)
@@ -509,6 +593,10 @@ class LibraryScanner @Inject constructor(
 
     private companion object {
         const val SCAN_BATCH_SIZE = 32
+        const val METADATA_TIMEOUT_MS = 15_000L
+        const val COVER_TIMEOUT_MS = 5_000L
+        const val HASH_TIMEOUT_MS = 60_000L
         const val METADATA_EXTRACTION_CONCURRENCY = 4
+        const val MAX_COVER_READS_PER_ALBUM = 3
     }
 }

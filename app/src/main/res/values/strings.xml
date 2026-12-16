@@ -263,6 +263,10 @@
     <string name="media_go_to_artist">Go to Artist</string>
     <string name="media_go_to_album">Go to Album</string>
     <string name="artist_song_count">%1$d Songs</string>
+    <plurals name="artist_album_count">
+        <item quantity="one">%1$d Album</item>
+        <item quantity="other">%1$d Albums</item>
+    </plurals>
     <string name="song_metadata_refreshed">Song metadata refreshed.</string>
     <string name="song_metadata_refresh_failed">Could not refresh song metadata.</string>
     <string name="song_folder_unavailable">No file manager can open this folder.</string>

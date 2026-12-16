@@ -69,6 +69,7 @@ import androidx.compose.ui.semantics.stateDescription
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.LayoutDirection
 import androidx.compose.ui.unit.dp
 import androidx.hilt.navigation.compose.hiltViewModel
@@ -83,7 +84,7 @@ private val SliderAreaHeight = 184.dp
 private val ThumbPad = 12.dp
 
 @Composable
-fun EqualizerScreen(onBack: () -> Unit) {
+fun EqualizerScreen(onBack: () -> Unit, bottomInset: Dp = 0.dp) {
     val model: MusicScreensViewModel = hiltViewModel()
     val state by model.equalizerState.collectAsState()
     var showSavePreset by remember { mutableStateOf(false) }
@@ -91,7 +92,7 @@ fun EqualizerScreen(onBack: () -> Unit) {
     Column(
         Modifier.fillMaxSize()
             .verticalScroll(rememberScrollState())
-            .padding(bottom = 24.dp),
+            .padding(bottom = 24.dp + bottomInset),
     ) {
         Row(Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 8.dp)) {
             GlassToolbarButton(onClick = onBack) {

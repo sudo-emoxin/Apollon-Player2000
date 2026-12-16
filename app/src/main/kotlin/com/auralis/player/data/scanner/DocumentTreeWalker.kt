@@ -52,19 +52,28 @@ class DocumentTreeWalker @Inject constructor(@ApplicationContext private val con
         ignoredNames: Set<String> = emptySet(),
         respectNoMedia: Boolean = true,
         enabledAudioFormats: Set<String> = com.auralis.player.settings.AppSettings.DEFAULT_AUDIO_FORMATS,
+        onUnreadableFolder: () -> Unit = {},
     ): Sequence<DiscoveredDocument> = sequence {
         val pending = ArrayDeque<String>()
         pending.addLast(rootDocumentId)
+        // Guards against providers that expose the same folder twice (links), which would loop forever.
+        val visited = HashSet<String>()
 
         while (pending.isNotEmpty()) {
             val parentDocumentId = pending.removeFirst()
+            if (!visited.add(parentDocumentId)) continue
             val childrenUri = DocumentsContract.buildChildDocumentsUriUsingTree(treeUri, parentDocumentId)
 
-            // Fail the walk on provider errors. The scanner then leaves the
-            // database untouched instead of treating an unreadable subtree as
-            // deleted files. The whole directory is read first so `.nomedia`
-            // can rule it out before any of its files are yielded.
-            val children = readChildren(childrenUri)
+            // An unreadable root fails the scan. An unreadable subfolder is skipped and reported, so the
+            // scanner can continue without treating the files under it as deleted.
+            // The whole directory is read first so `.nomedia` can rule it out before any file is yielded.
+            val children = try {
+                readChildren(childrenUri)
+            } catch (e: Exception) {
+                if (parentDocumentId == rootDocumentId) throw e
+                onUnreadableFolder()
+                continue
+            }
 
             val isRoot = parentDocumentId == rootDocumentId
             if (respectNoMedia && !isRoot && children.any { it.displayName == NO_MEDIA_FILE }) continue

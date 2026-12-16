@@ -11,6 +11,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.unit.dp
+import com.auralis.player.ui.theme.appearOnEnter
 
 @Composable
 fun EmptyState(
@@ -22,6 +23,7 @@ fun EmptyState(
     Column(
         modifier = modifier
             .fillMaxSize()
+            .appearOnEnter()
             .padding(32.dp),
         horizontalAlignment = Alignment.CenterHorizontally,
         verticalArrangement = Arrangement.Center,

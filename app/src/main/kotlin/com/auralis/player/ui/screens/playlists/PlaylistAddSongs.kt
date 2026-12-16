@@ -8,6 +8,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
+import androidx.compose.foundation.layout.PaddingValues
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxSize
@@ -44,6 +45,7 @@ import androidx.compose.ui.semantics.Role
 import androidx.compose.ui.semantics.contentDescription
 import androidx.compose.ui.semantics.semantics
 import androidx.compose.ui.text.style.TextOverflow
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import com.auralis.player.domain.model.Song
 import com.auralis.player.ui.components.ArtworkImage
@@ -54,6 +56,8 @@ import com.auralis.player.ui.components.ArtworkImage
  * check mark, so it is clear what is already there. Every tap adds straight away (no confirm step).
  *
  * @param playlistSongIds ids of the songs already in the playlist (live, so the check marks update).
+ * @param bottomInset height of the floating mini player + glass bottom bar drawn over the panel; the list pads
+ * its end with it so the last song can be scrolled clear of them.
  */
 @Composable
 internal fun AddSongsPanel(
@@ -63,6 +67,7 @@ internal fun AddSongsPanel(
     onAdd: (Song) -> Unit,
     onClose: () -> Unit,
     modifier: Modifier = Modifier,
+    bottomInset: Dp = 0.dp,
 ) {
     BackHandler(onBack = onClose)
     var query by rememberSaveable { mutableStateOf("") }
@@ -119,7 +124,7 @@ internal fun AddSongsPanel(
         when {
             songs.isEmpty() -> PanelMessage("Your library is empty", "Add a music folder from Settings first.")
             visible.isEmpty() -> PanelMessage("No songs found", "Nothing in your library matches “$needle”.")
-            else -> LazyColumn(Modifier.fillMaxSize()) {
+            else -> LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomInset)) {
                 items(visible, key = { it.id }) { song ->
                     AddSongRow(song = song, added = song.id in playlistSongIds, onAdd = { onAdd(song) })
                 }

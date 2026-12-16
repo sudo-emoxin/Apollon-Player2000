@@ -1,5 +1,6 @@
 package com.auralis.player.data.local.dao
 
+import androidx.paging.PagingSource
 import androidx.room.Dao
 import androidx.room.Embedded
 import androidx.room.Insert
@@ -72,8 +73,125 @@ private const val SONG_LIST_SELECT = """
     LEFT JOIN genres ON genres.id = songs.genreId
 """
 
+/** What the Library list and the Favorites page show: no playback statistics, no path, no lyrics. */
+data class LibrarySongRow(
+    val id: Long,
+    val documentId: String,
+    val folderId: Long,
+    val title: String,
+    val artistId: Long?,
+    val artistName: String?,
+    val albumId: Long?,
+    val albumTitle: String?,
+    val genreId: Long?,
+    val genreName: String?,
+    val composer: String?,
+    val year: Int?,
+    val trackNumber: Int?,
+    val totalTracks: Int?,
+    val discNumber: Int,
+    val totalDiscs: Int?,
+    val durationMs: Long,
+    val isFavorite: Boolean,
+    val artworkUri: String?,
+    val dateAdded: Long,
+    val mimeType: String?,
+    val bitrateKbps: Int?,
+    val sampleRateHz: Int?,
+    val displayName: String?,
+)
+
+/** The text of one song that the main Search looks at. */
+data class SongSearchRow(
+    val id: Long,
+    val title: String,
+    val artistName: String?,
+    val albumTitle: String?,
+    val composer: String?,
+    val genreName: String?,
+)
+
+/** The text a collection search looks at. */
+data class CollectionSearchRow(val id: Long, val title: String, val artistName: String?, val albumTitle: String?)
+
+private const val SEARCH_ROW_SELECT = """
+    SELECT songs.id AS id, songs.title AS title, artists.name AS artistName, albums.title AS albumTitle FROM songs
+    LEFT JOIN artists ON artists.id = songs.artistId
+    LEFT JOIN albums ON albums.id = songs.albumId
+"""
+
+private const val LIBRARY_ROW_SELECT = """
+    SELECT songs.id, songs.documentId, songs.folderId, songs.title, songs.artistId, artists.name AS artistName,
+        songs.albumId, albums.title AS albumTitle, songs.genreId, genres.name AS genreName, songs.composer,
+        songs.year, songs.trackNumber, songs.totalTracks, songs.discNumber, songs.totalDiscs, songs.durationMs,
+        songs.isFavorite, albums.artworkUri AS artworkUri, songs.dateAdded, songs.mimeType, songs.bitrateKbps,
+        songs.sampleRateHz, songs.displayName FROM songs
+    LEFT JOIN artists ON artists.id = songs.artistId
+    LEFT JOIN albums ON albums.id = songs.albumId
+    LEFT JOIN genres ON genres.id = songs.genreId
+"""
+
+// Filters and orders of the three collections. Searching is done in Kotlin (Unicode-aware), see CollectionSearch.kt.
+private const val FAVORITES_WHERE = "WHERE songs.isAvailable = 1 AND songs.isFavorite = 1"
+private const val FAVORITES_ORDER = "ORDER BY songs.favoritedAt DESC, songs.id ASC"
+private const val RECENT_WHERE = "WHERE songs.isAvailable = 1 AND songs.lastPlayedAt IS NOT NULL"
+private const val RECENT_ORDER = "ORDER BY songs.lastPlayedAt DESC, songs.id ASC"
+private const val MOST_WHERE = "WHERE songs.isAvailable = 1 AND songs.playCount > 0"
+private const val MOST_ORDER = "ORDER BY songs.playCount DESC, songs.lastPlayedAt DESC, songs.titleSortKey ASC, songs.id ASC"
+
 @Dao
 interface SongDao {
+
+    @Query("$LIBRARY_ROW_SELECT WHERE songs.isAvailable = 1 ORDER BY songs.titleSortKey ASC, songs.id ASC")
+    fun observeLibrary(): Flow<List<LibrarySongRow>>
+
+    // --- The three collection pages: paged for the list, plain reads for the play actions ----------
+
+    @Query("$LIBRARY_ROW_SELECT $FAVORITES_WHERE $FAVORITES_ORDER")
+    fun pagingFavorites(): PagingSource<Int, LibrarySongRow>
+
+    @Query("$LIBRARY_ROW_SELECT $RECENT_WHERE $RECENT_ORDER")
+    fun pagingRecentlyPlayed(): PagingSource<Int, LibrarySongRow>
+
+    @Query("$LIBRARY_ROW_SELECT $MOST_WHERE $MOST_ORDER")
+    fun pagingMostPlayed(): PagingSource<Int, LibrarySongRow>
+
+    @Query("$LIBRARY_ROW_SELECT $FAVORITES_WHERE $FAVORITES_ORDER")
+    suspend fun favoritesOnce(): List<LibrarySongRow>
+
+    @Query("$LIBRARY_ROW_SELECT $RECENT_WHERE $RECENT_ORDER")
+    suspend fun recentlyPlayedOnce(): List<LibrarySongRow>
+
+    @Query("$LIBRARY_ROW_SELECT $MOST_WHERE $MOST_ORDER")
+    suspend fun mostPlayedOnce(): List<LibrarySongRow>
+
+    // Searching: the text fields of the collection in order; matching happens in Kotlin, then rows load by id.
+    @Query("$SEARCH_ROW_SELECT $FAVORITES_WHERE $FAVORITES_ORDER")
+    fun observeFavoriteSearchRows(): Flow<List<CollectionSearchRow>>
+
+    @Query("$SEARCH_ROW_SELECT $RECENT_WHERE $RECENT_ORDER")
+    fun observeRecentSearchRows(): Flow<List<CollectionSearchRow>>
+
+    @Query("$SEARCH_ROW_SELECT $MOST_WHERE $MOST_ORDER")
+    fun observeMostSearchRows(): Flow<List<CollectionSearchRow>>
+
+    /** For at most a few hundred ids at a time (SQLite's bound-parameter limit). */
+    @Query("$LIBRARY_ROW_SELECT WHERE songs.id IN (:ids)")
+    suspend fun rowsByIds(ids: List<Long>): List<LibrarySongRow>
+
+    /** Counts and total durations of the three collections in one pass (the Playlists overview and the page headers). */
+    @Query(
+        """
+        SELECT COALESCE(SUM(isFavorite), 0) AS favorites,
+            COALESCE(SUM(CASE WHEN lastPlayedAt IS NOT NULL THEN 1 ELSE 0 END), 0) AS recentlyPlayed,
+            COALESCE(SUM(CASE WHEN playCount > 0 THEN 1 ELSE 0 END), 0) AS mostPlayed,
+            COALESCE(SUM(CASE WHEN isFavorite = 1 THEN durationMs END), 0) AS favoritesMs,
+            COALESCE(SUM(CASE WHEN lastPlayedAt IS NOT NULL THEN durationMs END), 0) AS recentlyPlayedMs,
+            COALESCE(SUM(CASE WHEN playCount > 0 THEN durationMs END), 0) AS mostPlayedMs
+        FROM songs WHERE isAvailable = 1
+        """,
+    )
+    fun observeCollectionCounts(): Flow<com.auralis.player.domain.model.CollectionCounts>
 
     // --- Reads used by the Home screen and playback --------------------------
 
@@ -127,36 +245,56 @@ interface SongDao {
     @Query("$SONG_WITH_METADATA_SELECT WHERE songs.id IN (:songIds)")
     suspend fun findWithMetadataByIds(songIds: List<Long>): List<SongWithMetadata>
 
+    // --- Home: small results instead of the whole library ---------------------
+
+    @Query(
+        """
+        SELECT albumId, SUM(isFavorite) AS favoriteSongs,
+            SUM(CASE WHEN id IN (SELECT songId FROM playlist_songs) THEN 1 ELSE 0 END) AS playlistSongs,
+            SUM(playCount) AS totalPlays, COALESCE(MAX(lastPlayedAt), 0) AS lastPlayedAt
+        FROM songs WHERE isAvailable = 1 AND albumId IS NOT NULL GROUP BY albumId
+        """,
+    )
+    fun observeAlbumSongStats(): Flow<List<com.auralis.player.domain.model.AlbumSongStats>>
+
+    @Query("SELECT id FROM songs WHERE isAvailable = 1")
+    fun observeAvailableIds(): Flow<List<Long>>
+
+    @Query("$SONG_LIST_SELECT WHERE songs.isAvailable = 1 AND songs.id IN (:songIds)")
+    fun observeByIds(songIds: List<Long>): Flow<List<SongWithMetadata>>
+
     // --- Reads reserved for later phases (Library / Search / Album screens) --
 
     @Query("$SONG_LIST_SELECT WHERE songs.isAvailable = 1 ORDER BY songs.titleSortKey ASC")
     fun observeAll(): Flow<List<SongWithMetadata>>
 
-    @Query("$SONG_LIST_SELECT WHERE songs.isAvailable = 1 AND songs.albumId = :albumId ORDER BY songs.discNumber, songs.trackNumber")
-    fun observeByAlbum(albumId: Long): Flow<List<SongWithMetadata>>
+    // The album, artist and search pages show no playback statistics, so they read the stat-free row (equal after a
+    // play, which lets the repository drop the emission before mapping and sorting). Room still re-runs the SQL.
+    @Query("$LIBRARY_ROW_SELECT WHERE songs.isAvailable = 1 AND songs.albumId = :albumId ORDER BY songs.discNumber, songs.trackNumber")
+    fun observeAlbumRows(albumId: Long): Flow<List<LibrarySongRow>>
 
-    /** Songs of an album artist: every available song on an album whose album-artist tag is [artistId]. */
-    @Query("$SONG_LIST_SELECT WHERE songs.isAvailable = 1 AND albums.albumArtistId = :artistId ORDER BY songs.titleSortKey ASC")
-    fun observeByArtist(artistId: Long): Flow<List<SongWithMetadata>>
+    @Query("$LIBRARY_ROW_SELECT WHERE songs.isAvailable = 1 AND albums.albumArtistId = :artistId ORDER BY songs.titleSortKey ASC")
+    fun observeArtistRows(artistId: Long): Flow<List<LibrarySongRow>>
+
+    /** The text the main Search matches, in the order results are shown; matching is done in Kotlin (Unicode-aware). */
+    @Query(
+        """
+        SELECT songs.id AS id, songs.title AS title, artists.name AS artistName, albums.title AS albumTitle,
+            songs.composer AS composer, genres.name AS genreName FROM songs
+        LEFT JOIN artists ON artists.id = songs.artistId
+        LEFT JOIN albums ON albums.id = songs.albumId
+        LEFT JOIN genres ON genres.id = songs.genreId
+        WHERE songs.isAvailable = 1 ORDER BY songs.titleSortKey ASC, songs.id ASC
+        """,
+    )
+    fun observeSearchRows(): Flow<List<SongSearchRow>>
+
+    /** For the few hundred ids of one search result. */
+    @Query("$LIBRARY_ROW_SELECT WHERE songs.isAvailable = 1 AND songs.id IN (:ids)")
+    fun observeRowsByIds(ids: List<Long>): Flow<List<LibrarySongRow>>
 
     @Query("$SONG_LIST_SELECT WHERE songs.isAvailable = 1 AND songs.genreId = :genreId")
     fun observeByGenre(genreId: Long): Flow<List<SongWithMetadata>>
-
-    /**
-     * Matches title, artist, album, composer and genre. [query] must already
-     * have its LIKE wildcards (`%`, `_`, `\\`) escaped with a backslash.
-     */
-    @Query(
-        "$SONG_LIST_SELECT " +
-            "WHERE songs.isAvailable = 1 AND (" +
-            "songs.title LIKE '%' || :query || '%' ESCAPE '\\' OR " +
-            "artists.name LIKE '%' || :query || '%' ESCAPE '\\' OR " +
-            "albums.title LIKE '%' || :query || '%' ESCAPE '\\' OR " +
-            "songs.composer LIKE '%' || :query || '%' ESCAPE '\\' OR " +
-            "genres.name LIKE '%' || :query || '%' ESCAPE '\\') " +
-            "ORDER BY songs.titleSortKey ASC LIMIT 200",
-    )
-    fun search(query: String): Flow<List<SongWithMetadata>>
 
     // --- Duplicate-detection / import support (Phase 4 scanner) -------------
 
@@ -198,8 +336,9 @@ interface SongDao {
     @Update
     suspend fun update(song: SongEntity)
 
-    @Query("UPDATE songs SET isAvailable = 1 WHERE documentId = :documentId")
-    suspend fun markAvailable(documentId: String)
+    /** Only touches a hidden row, so an unchanged library does not invalidate the live queries. */
+    @Query("UPDATE songs SET isAvailable = 1 WHERE documentId = :documentId AND isAvailable = 0")
+    suspend fun markAvailable(documentId: String): Int
 
     @Query("DELETE FROM songs WHERE folderId = :folderId")
     suspend fun deleteByFolder(folderId: Long)

@@ -8,6 +8,14 @@ import androidx.compose.animation.animateColorAsState
 import androidx.compose.animation.core.tween
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
+import androidx.compose.foundation.LocalIndication
+import androidx.compose.foundation.interaction.MutableInteractionSource
+import com.auralis.player.ui.components.AnimatedPlayPauseIcon
+import com.auralis.player.ui.theme.appearOnEnter
+import com.auralis.player.ui.theme.pressScale
+import com.auralis.player.ui.theme.popInOnEnter
+import com.auralis.player.ui.theme.rememberEntranceTracker
+import com.auralis.player.ui.theme.staggeredEntrance
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -165,6 +173,8 @@ fun AlbumDetailScreen(onBack: () -> Unit, onOpenArtist: (Long) -> Unit = {}, onO
     val numberFormat = remember { NumberFormat.getIntegerInstance().apply { isGroupingUsed = false } }
 
     val listState = rememberLazyListState()
+    // Track rows ease in once, the first time they appear; scrolling never replays it.
+    val entrance = rememberEntranceTracker()
     val density = LocalDensity.current
     val fadeStartPx = with(density) { 300.dp.toPx() }
     val fadeLengthPx = with(density) { 70.dp.toPx() }
@@ -198,6 +208,7 @@ fun AlbumDetailScreen(onBack: () -> Unit, onOpenArtist: (Long) -> Unit = {}, onO
                             ArtworkImage(
                                 current.artworkUri,
                                 Modifier
+                                    .popInOnEnter()
                                     .fillMaxWidth(0.63f)
                                     .aspectRatio(1f)
                                     .shadow(20.dp, coverShape),
@@ -212,10 +223,11 @@ fun AlbumDetailScreen(onBack: () -> Unit, onOpenArtist: (Long) -> Unit = {}, onO
                             fontWeight = FontWeight.Bold,
                             maxLines = 2,
                             overflow = TextOverflow.Ellipsis,
-                            modifier = Modifier.fillMaxWidth().padding(start = 16.dp, end = 16.dp, top = 22.dp),
+                            modifier = Modifier.fillMaxWidth().appearOnEnter(60).padding(start = 16.dp, end = 16.dp, top = 22.dp),
                         )
                         Row(
                             Modifier
+                                .appearOnEnter(100)
                                 .padding(start = 16.dp, end = 16.dp, top = 12.dp)
                                 .clip(RoundedCornerShape(8.dp))
                                 .clickable(enabled = albumArtist != null) { albumArtist?.let { onOpenArtist(it.id) } },
@@ -276,7 +288,7 @@ fun AlbumDetailScreen(onBack: () -> Unit, onOpenArtist: (Long) -> Unit = {}, onO
                 item { EmptyState("No tracks found", "This album has no available songs.") }
             } else {
                 itemsIndexed(songs, key = { _, song -> song.id }) { index, song ->
-                    Column {
+                    Column(Modifier.staggeredEntrance(entrance, "track_${song.id}", index)) {
                         val showDiscHeader = (current?.discCount ?: 1) > 1 &&
                             (index == 0 || songs[index - 1].discNumber != song.discNumber)
                         if (showDiscHeader) {
@@ -357,6 +369,7 @@ private fun AlbumActionRow(
     onEditFile: (() -> Unit)? = null,
 ) {
     val primary = MaterialTheme.colorScheme.primary
+    val playInteraction = remember { MutableInteractionSource() }
     var menuOpen by remember { mutableStateOf(false) }
     var plusMenuOpen by remember { mutableStateOf(false) }
     Row(
@@ -443,13 +456,18 @@ private fun AlbumActionRow(
         Box(
             Modifier
                 .size(52.dp)
+                .pressScale(playInteraction)
                 .clip(CircleShape)
                 .background(if (hasSongs) primary else primary.copy(alpha = 0.4f))
-                .clickable(enabled = hasSongs) { if (playingHere) onTogglePlayPause() else onPlay() },
+                .clickable(
+                    interactionSource = playInteraction,
+                    indication = LocalIndication.current,
+                    enabled = hasSongs,
+                ) { if (playingHere) onTogglePlayPause() else onPlay() },
             contentAlignment = Alignment.Center,
         ) {
-            Icon(
-                if (playingHere && isPlaying) Icons.Default.Pause else Icons.Default.PlayArrow,
+            AnimatedPlayPauseIcon(
+                isPlaying = playingHere && isPlaying,
                 contentDescription = stringResource(R.string.action_play),
                 tint = MaterialTheme.colorScheme.onPrimary,
                 modifier = Modifier.size(32.dp),

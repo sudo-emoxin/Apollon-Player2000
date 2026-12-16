@@ -16,6 +16,7 @@ import androidx.compose.material3.MaterialTheme
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
@@ -57,6 +58,17 @@ private object ArtworkCache {
 
     fun peek(path: String, targetPx: Int): ImageBitmap? = cache.get(key(path, targetPx))
 
+    /**
+     * The decode size a tile settled on once it was measured, by the size it guessed. A new tile of the same kind
+     * starts from that size, so a cover that is already cached is found on the tile's very first frame instead of
+     * after a measure pass. Only read and written on the main thread (composition).
+     */
+    private val measuredByGuess = HashMap<Int, Int>()
+
+    fun startingSize(guessPx: Int): Int = measuredByGuess[guessPx] ?: guessPx
+
+    fun rememberMeasured(guessPx: Int, measuredPx: Int) { measuredByGuess[guessPx] = measuredPx }
+
     /** Blocking decode; call off the main thread. */
     fun load(path: String, targetPx: Int): ImageBitmap? {
         peek(path, targetPx)?.let { return it }
@@ -96,43 +108,76 @@ fun ArtworkImage(
     shape: Shape = RoundedCornerShape(10.dp),
 ) {
     val targetPx = with(LocalDensity.current) { targetSize.roundToPx() }
-    var measuredSize by remember(targetSize) { mutableIntStateOf(targetPx) }
+    var measuredSize by remember(targetSize) { mutableIntStateOf(ArtworkCache.startingSize(targetPx)) }
     val decodeTargetPx = artworkDecodeTargetPx(measuredSize, measuredSize)
+    // Covers are drawn at the size the tile really has, which can differ from the [targetSize] guess (album grids are
+    // drawn at ~150-180 dp, the guess is 220 dp). Decoding at the guess and again at the real size doubled the decode
+    // work while scrolling, so a cover that is not cached yet waits for its measured size (one frame) before decoding.
+    var sizeKnown by remember { mutableStateOf(false) }
     val image by produceState<ImageBitmap?>(
         initialValue = path?.let { ArtworkCache.peek(it, decodeTargetPx) },
         key1 = path,
         key2 = decodeTargetPx,
+        key3 = sizeKnown,
     ) {
-        value = if (path == null) null else withContext(ArtworkDecodeDispatcher) { ArtworkCache.load(path, decodeTargetPx) }
+        // The state outlives a change of [path] (the mini player keeps one ArtworkImage while the song changes), so
+        // the cover is looked up again for the current path instead of keeping whatever was shown before: the old
+        // check ("already have an image, do nothing") left the previous song's cover on screen.
+        if (path == null) {
+            value = null
+            return@produceState
+        }
+        val cached = ArtworkCache.peek(path, decodeTargetPx)
+        when {
+            cached != null -> value = cached
+            !sizeKnown -> Unit
+            else -> value = withContext(ArtworkDecodeDispatcher) { ArtworkCache.load(path, decodeTargetPx) }
+        }
     }
+    // A cover that is already in memory is drawn straight away; only one that has to be decoded fades in. Setting up
+    // a Crossfade for every row and tile that scrolls into view was wasted work while scrolling fast.
+    val fadeIn = remember(path, decodeTargetPx) { path != null && ArtworkCache.peek(path, decodeTargetPx) == null }
 
     Box(
         modifier = modifier.onSizeChanged { size: IntSize ->
             val actualTarget = artworkDecodeTargetPx(size.width, size.height)
-            if (size.width > 0 && size.height > 0 && measuredSize != actualTarget) measuredSize = actualTarget
+            if (size.width > 0 && size.height > 0) {
+                if (measuredSize != actualTarget) {
+                    measuredSize = actualTarget
+                    ArtworkCache.rememberMeasured(targetPx, actualTarget)
+                }
+                if (!sizeKnown) sizeKnown = true
+            }
         }
             .clip(shape)
             .background(MaterialTheme.colorScheme.surfaceVariant),
         contentAlignment = Alignment.Center,
     ) {
-        Crossfade(targetState = image, animationSpec = tween(220), label = "artwork") { bitmap ->
-            if (bitmap != null) {
-                Image(
-                    bitmap = bitmap,
-                    contentDescription = null,
-                    contentScale = ContentScale.Crop,
-                    modifier = Modifier.fillMaxSize(),
-                )
-            } else {
-                Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
-                    Icon(
-                        imageVector = Icons.Filled.MusicNote,
-                        contentDescription = null,
-                        tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        modifier = Modifier.fillMaxSize(0.5f),
-                    )
-                }
-            }
+        if (fadeIn) {
+            Crossfade(targetState = image, animationSpec = tween(220), label = "artwork") { bitmap -> ArtworkContent(bitmap) }
+        } else {
+            ArtworkContent(image)
+        }
+    }
+}
+
+@Composable
+private fun ArtworkContent(bitmap: ImageBitmap?) {
+    if (bitmap != null) {
+        Image(
+            bitmap = bitmap,
+            contentDescription = null,
+            contentScale = ContentScale.Crop,
+            modifier = Modifier.fillMaxSize(),
+        )
+    } else {
+        Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
+            Icon(
+                imageVector = Icons.Filled.MusicNote,
+                contentDescription = null,
+                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                modifier = Modifier.fillMaxSize(0.5f),
+            )
         }
     }
 }

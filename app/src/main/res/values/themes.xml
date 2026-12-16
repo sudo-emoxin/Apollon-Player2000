@@ -11,4 +11,15 @@
         <item name="android:statusBarColor">@color/window_background</item>
         <item name="android:windowLightStatusBar">false</item>
     </style>
+
+    <!--
+      Only the launch theme of MainActivity (see the manifest): a black window until the first frame, so the
+      loading screen is never preceded by a white flash. MainActivity switches back to Theme.Auralis in
+      onCreate, so nothing else about the app's theme changes. Android 12+ overrides this in values-v31.
+    -->
+    <style name="Theme.Auralis.Starting">
+        <item name="android:windowBackground">@color/loading_background</item>
+        <item name="android:statusBarColor">@color/loading_background</item>
+        <item name="android:navigationBarColor">@color/loading_background</item>
+    </style>
 </resources>

@@ -36,14 +36,18 @@ import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.foundation.text.KeyboardOptions
 import androidx.compose.foundation.text.KeyboardActions
 import androidx.hilt.navigation.compose.hiltViewModel
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
 import androidx.compose.foundation.background
 import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.togetherWith
 import androidx.compose.animation.core.tween
 import androidx.compose.animation.expandHorizontally
 import androidx.compose.animation.fadeIn
@@ -86,12 +90,18 @@ import com.auralis.player.ui.screens.MusicScreensViewModel
 import com.auralis.player.ui.screens.PlaylistTarget
 import com.auralis.player.ui.screens.PlaylistTargetDialog
 
+/**
+ * Search: a pinned header, search field and tab strip above one scrolling list. The lists run behind the
+ * floating mini player and glass bottom bar; [bottomInset] (their height) is each list's end padding, so
+ * the last result can always be scrolled fully into view.
+ */
 @Composable
-fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
+fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit, bottomInset: Dp = 0.dp) {
     val model: MusicScreensViewModel = hiltViewModel()
-    val songs by model.searchSongs.collectAsState(initial = emptyList())
-    val albums by model.searchAlbums.collectAsState(initial = emptyList())
-    val artists by model.searchArtists.collectAsState(initial = emptyList())
+    // Lifecycle-aware: while Search is not visible the library text it filters is released.
+    val songs by model.searchSongs.collectAsStateWithLifecycle(initialValue = emptyList())
+    val albums by model.searchAlbums.collectAsStateWithLifecycle(initialValue = emptyList())
+    val artists by model.searchArtists.collectAsStateWithLifecycle(initialValue = emptyList())
     val searchHistory by model.searchHistory.collectAsState(initial = emptyList())
     // Album cards show the album artist, like the Library, so Search needs every artist's name.
     val allArtists by model.artists.collectAsState(initial = emptyList())
@@ -133,12 +143,20 @@ fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
             },
         )
         GlassSegmentedTabs(labels = tabs, selectedIndex = selectedTab, onSelect = { selectedTab = it })
-        if (query.isBlank()) {
+        // Switching between the recent-searches list and the results, or between result tabs, cross-fades.
+        // Typing inside one result tab never changes the target, so the animation cannot get in its way.
+        AnimatedContent(
+            targetState = if (query.isBlank()) SearchModeHistory else selectedTab,
+            modifier = Modifier.weight(1f).fillMaxWidth(),
+            transitionSpec = { fadeIn(tween(180)) togetherWith fadeOut(tween(120)) },
+            label = "searchMode",
+        ) { mode ->
+        if (mode == SearchModeHistory) {
             if (searchHistory.isEmpty()) {
-                EmptyState("Search your music", "Type a song, album, or artist name.")
+                EmptyState("Search your music", "Type a song, album, or artist name.", Modifier.padding(bottom = bottomInset))
             } else {
                 // Plain, spacious list: search icon + query per entry, newest first, no cards or dividers.
-                LazyColumn(Modifier.fillMaxSize()) {
+                LazyColumn(Modifier.fillMaxSize(), contentPadding = PaddingValues(bottom = bottomInset)) {
                     item(key = "history_header") {
                         Row(
                             Modifier.fillMaxWidth().padding(start = 20.dp, end = 8.dp),
@@ -165,10 +183,10 @@ fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                 }
             }
         } else {
-            when (selectedTab) {
-                0 -> if (songs.isEmpty()) EmptyState("No matching songs", "Try a different search.") else {
-                    LazyColumn(Modifier.fillMaxSize(), state = songsState) {
-                        items(songs, key = { it.id }) { song ->
+            when (mode) {
+                0 -> if (songs.isEmpty()) EmptyState("No matching songs", "Try a different search.", Modifier.padding(bottom = bottomInset)) else {
+                    LazyColumn(Modifier.fillMaxSize(), state = songsState, contentPadding = PaddingValues(bottom = bottomInset)) {
+                        items(songs, key = { it.id }, contentType = { "song" }) { song ->
                             // The same row as Library > Songs: heart + three-dot menu only.
                             MenuSongRow(
                                 song,
@@ -181,17 +199,17 @@ fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                         }
                     }
                 }
-                1 -> if (albums.isEmpty()) EmptyState("No matching albums", "Try a different search.") else {
+                1 -> if (albums.isEmpty()) EmptyState("No matching albums", "Try a different search.", Modifier.padding(bottom = bottomInset)) else {
                     // Same cards and grid as the Library's Albums tab, so covers are the normal size.
                     LazyVerticalGrid(
                         columns = GridCells.Adaptive(150.dp),
                         state = albumsState,
                         modifier = Modifier.fillMaxSize(),
-                        contentPadding = PaddingValues(horizontal = 16.dp, vertical = 12.dp),
+                        contentPadding = PaddingValues(start = 16.dp, top = 12.dp, end = 16.dp, bottom = 12.dp + bottomInset),
                         horizontalArrangement = Arrangement.spacedBy(16.dp),
                         verticalArrangement = Arrangement.spacedBy(20.dp),
                     ) {
-                        items(albums, key = { it.id }) { album ->
+                        items(albums, key = { it.id }, contentType = { "album" }) { album ->
                             AlbumCard(
                                 album,
                                 artistName = album.albumArtistId?.let(artistNames::get) ?: unknownArtist,
@@ -203,18 +221,21 @@ fun SearchScreen(onOpenAlbum: (Long) -> Unit, onOpenArtist: (Long) -> Unit) {
                         }
                     }
                 }
-                else -> if (artists.isEmpty()) EmptyState("No matching artists", "Try a different search.") else {
-                    LazyColumn(Modifier.fillMaxSize(), state = artistsState) {
-                        items(artists, key = { it.id }) { artist ->
+                else -> if (artists.isEmpty()) EmptyState("No matching artists", "Try a different search.", Modifier.padding(bottom = bottomInset)) else {
+                    LazyColumn(Modifier.fillMaxSize(), state = artistsState, contentPadding = PaddingValues(bottom = bottomInset)) {
+                        items(artists, key = { it.id }, contentType = { "artist" }) { artist ->
                             ArtistRow(artist, onClick = { onOpenArtist(artist.id) })
                         }
                     }
                 }
             }
         }
+        }
     }
     PlaylistTargetDialog(playlistTarget, model) { playlistTarget = null }
 }
+
+private const val SearchModeHistory = -1
 
 /**
  * One entry of "Recent searches": a magnifying glass at a fixed left edge and the query starting at

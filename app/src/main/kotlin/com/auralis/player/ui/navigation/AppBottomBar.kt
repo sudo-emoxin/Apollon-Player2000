@@ -1,6 +1,7 @@
 package com.auralis.player.ui.navigation
 
 import androidx.compose.foundation.BorderStroke
+import androidx.compose.animation.core.Animatable
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -15,10 +16,13 @@ import androidx.compose.material3.NavigationBarItem
 import androidx.compose.material3.NavigationBarItemDefaults
 import androidx.compose.material3.Surface
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.getValue
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.graphicsLayer
 import androidx.compose.ui.res.stringResource
 import androidx.compose.ui.unit.Dp
 import androidx.compose.ui.unit.dp
@@ -26,6 +30,8 @@ import androidx.navigation.NavDestination.Companion.hierarchy
 import androidx.navigation.NavGraph.Companion.findStartDestination
 import androidx.navigation.NavHostController
 import androidx.navigation.compose.currentBackStackEntryAsState
+import com.auralis.player.ui.theme.LocalAnimationsEnabled
+import com.auralis.player.ui.theme.Motion
 
 /** Height and shape shared by the bottom navigation bar and the mini player above it. */
 internal val BottomPanelHeight = 72.dp
@@ -63,6 +69,7 @@ fun AppBottomBar(navController: NavHostController) {
     val backStackEntry by navController.currentBackStackEntryAsState()
     val currentDestination = backStackEntry?.destination
     val scrollResets = LocalScrollResetSignals.current
+    val animationsEnabled = LocalAnimationsEnabled.current
 
     BottomPanelSurface(
         modifier = Modifier.navigationBarsPadding().padding(vertical = 8.dp),
@@ -84,6 +91,20 @@ fun AppBottomBar(navController: NavHostController) {
         ) {
             Destination.bottomBarItems.forEach { destination ->
                 val selected = currentDestination?.hierarchy?.any { it.route == destination.route } == true
+                // When a tab becomes active its icon gives a brief nudge (grow, settle) and returns to its normal
+                // size, so the resting look is unchanged. Read in the graphics layer: no recomposition.
+                val iconScale = remember { Animatable(1f) }
+                val firstComposition = remember { booleanArrayOf(true) }
+                LaunchedEffect(selected) {
+                    if (firstComposition[0]) {
+                        firstComposition[0] = false
+                        return@LaunchedEffect
+                    }
+                    if (selected && animationsEnabled) {
+                        iconScale.animateTo(1.14f, Motion.standard(Motion.Quick))
+                        iconScale.animateTo(1f, Motion.standard(Motion.Short))
+                    }
+                }
                 NavigationBarItem(
                     selected = selected,
                     onClick = {
@@ -96,7 +117,12 @@ fun AppBottomBar(navController: NavHostController) {
                         Icon(
                             destination.icon,
                             contentDescription = stringResource(destination.labelRes),
-                            modifier = Modifier.size(23.dp),
+                            modifier = Modifier
+                                .size(23.dp)
+                                .graphicsLayer {
+                                    scaleX = iconScale.value
+                                    scaleY = iconScale.value
+                                },
                         )
                     },
                     label = null,

@@ -77,11 +77,27 @@ interface MusicRepository {
 
     /** Ids of songs that sit in at least one playlist (each once, however many playlists hold it). */
     fun observeSavedSongIds(): Flow<List<Long>>
+    fun observeLibrarySongs(): Flow<List<Song>>
+    /** Counts and total durations of Favorites, Recently Played and Most Played from one aggregate query. */
+    fun observeCollectionCounts(): Flow<com.auralis.player.domain.model.CollectionCounts>
+
+    /** One collection as database-backed pages. [queries] is the live search text (blank = whole collection). */
+    fun pagedCollection(
+        kind: com.auralis.player.domain.model.CollectionKind,
+        queries: Flow<String>,
+    ): Flow<androidx.paging.PagingData<Song>>
+
+    /** The whole collection in display order, for Play / Shuffle / queue actions rather than for display. */
+    suspend fun collectionSongs(kind: com.auralis.player.domain.model.CollectionKind, query: String = ""): List<Song>
+    fun observeAlbumSongStats(): Flow<List<com.auralis.player.domain.model.AlbumSongStats>>
+    fun observeAvailableSongIds(): Flow<List<Long>>
+    fun observeSongsByIds(ids: List<Long>): Flow<List<Song>>
     fun observeLibraryStats(): Flow<LibraryStats>
     fun observeArtists(): Flow<List<Artist>>
-    fun searchSongs(query: String): Flow<List<Song>>
-    fun searchAlbums(query: String): Flow<List<Album>>
-    fun searchArtists(query: String): Flow<List<Artist>>
+    /** The main Search: each follows the live search text; blank gives an empty list. Unicode-aware matching. */
+    fun searchSongs(queries: Flow<String>): Flow<List<Song>>
+    fun searchAlbums(queries: Flow<String>): Flow<List<Album>>
+    fun searchArtists(queries: Flow<String>): Flow<List<Artist>>
 
     fun observeIsFavorite(songId: Long): Flow<Boolean>
     fun observeLyrics(songId: Long): Flow<String?>
@@ -107,6 +123,9 @@ interface MusicRepository {
     suspend fun renamePlaylist(playlistId: Long, name: String)
     suspend fun deletePlaylist(playlistId: Long)
     suspend fun addSongToPlaylist(playlistId: Long, songId: Long)
+
+    /** Appends [songIds] in order in one transaction (repeats allowed, like [addSongToPlaylist]); observers are notified once. */
+    suspend fun addSongsToPlaylist(playlistId: Long, songIds: List<Long>)
 
     /**
      * Appends [songIds] (in order) to the end of the playlist, skipping songs it already holds and repeats

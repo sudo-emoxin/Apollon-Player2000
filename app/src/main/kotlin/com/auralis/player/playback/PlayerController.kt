@@ -15,10 +15,13 @@ import com.auralis.player.domain.model.Song
 import com.auralis.player.R
 import com.auralis.player.domain.repository.MusicRepository
 import com.auralis.player.settings.PlaybackSnapshot
+import com.auralis.player.settings.QueueStore
 import com.auralis.player.settings.SettingsDataStore
 import com.google.common.util.concurrent.ListenableFuture
 import dagger.hilt.android.qualifiers.ApplicationContext
 import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.channels.Channel
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
 import kotlinx.coroutines.SupervisorJob
@@ -51,6 +54,7 @@ class PlayerController @Inject constructor(
     @ApplicationContext private val context: Context,
     private val repository: MusicRepository,
     private val settingsDataStore: SettingsDataStore,
+    private val queueStore: QueueStore,
     private val playbackBridge: PlaybackBridge,
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
@@ -78,6 +82,50 @@ class PlayerController @Inject constructor(
     /** The queue as [Song]s, kept in step with what was last handed to the player. */
     private var currentQueue: List<Song> = emptyList()
 
+    /**
+     * One request to save the playback state. [queue] is set only when the song ids have to be written (the queue
+     * changed since they were last written); otherwise just the index, position and modes are saved.
+     */
+    private class PersistRequest(
+        val queue: List<Song>?,
+        val revision: Long,
+        val index: Int,
+        val positionMs: Long,
+        val shuffleEnabled: Boolean,
+        val repeatMode: Int,
+    )
+
+    // Saves go through one worker, in order. Conflated: a burst of queue edits or track changes is written once,
+    // with the newest values, and the id list (the expensive part) is built on the IO thread, not the main thread.
+    private val persistRequests = Channel<PersistRequest>(Channel.CONFLATED)
+    @Volatile private var lastQueueWritten: List<Song>? = null
+
+    /** Counts queue replacements. A saved state is only applied to the queue with the same revision (see QueueStore). */
+    private var queueRevision = 0L
+    private var revisionAssignedTo: List<Song>? = null
+
+    init {
+        scope.launch(Dispatchers.IO) {
+            for (request in persistRequests) {
+                try {
+                    val queue = request.queue
+                    if (queue != null) {
+                        // The queue first, then the state that refers to it. If the process dies in between, the saved
+                        // revisions differ at the next start and the stale index/position is dropped, not misapplied.
+                        queueStore.save(queue.map { it.id }, request.revision)
+                        lastQueueWritten = queue
+                    }
+                    settingsDataStore.savePlaybackState(
+                        request.index, request.positionMs, request.shuffleEnabled, request.repeatMode, request.revision,
+                    )
+                } catch (e: CancellationException) {
+                    throw e
+                } catch (e: Exception) {
+                    // A failed save leaves the previous complete state; the next request tries again.
+                }
+            }
+        }
+    }
     init {
         scope.launch {
             settingsDataStore.settings.collect {
@@ -102,8 +150,12 @@ class PlayerController @Inject constructor(
                 Toast.makeText(context, context.getString(R.string.playback_error_skipping, failedSong.title), Toast.LENGTH_LONG).show()
             }
             // Continue through the queue so one corrupt or vanished document
-            // cannot strand playback on a broken item.
-            if (player.hasNextMediaItem()) player.seekToNextMediaItem() else player.pause()
+            // cannot strand playback on a broken item. An errored player is IDLE, so it has to be
+            // prepared again or the next track would be selected but never start.
+            if (player.hasNextMediaItem()) {
+                player.seekToNextMediaItem()
+                player.prepare()
+            } else player.pause()
         }
 
         override fun onEvents(player: Player, events: Player.Events) {
@@ -192,28 +244,33 @@ class PlayerController @Inject constructor(
      * loaded (activity recreated while the service lived on) or the user has
      * already started playing by the time the saved songs are resolved.
      */
-    fun restoreLastSession() {
-        scope.launch {
-            if (currentQueue.isNotEmpty()) return@launch
-            val snapshot = settingsDataStore.playbackSnapshot.first()
-            if (snapshot.songIds.isEmpty()) return@launch
-
-            val songs = repository.getSongsByIds(snapshot.songIds)
-            if (songs.isEmpty()) return@launch
-
-            // `songs` is an in-order subsequence of the saved ids (vanished
-            // songs are dropped); recover each survivor's original index so
-            // the saved position can be matched to the right one.
-            val originalIndexes = ArrayList<Int>(songs.size)
-            var next = 0
-            snapshot.songIds.forEachIndexed { index, id ->
-                if (next < songs.size && songs[next].id == id) {
-                    originalIndexes += index
-                    next++
-                }
+    fun restoreLastSession(): Job {
+        return scope.launch {
+            // Nothing in here may take the app down: an unreadable queue file, a failed database read or an invalid
+            // entry just means "restore nothing" (or less); the saved data stays as it is.
+            try {
+                restoreSavedQueue()
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                android.util.Log.w("PlayerController", "Restoring the saved queue failed", e)
             }
-            val start = originalIndexes.indexOfFirst { it >= snapshot.index }.let { if (it == -1) songs.lastIndex else it }
-            val savedPositionMs = if (originalIndexes.getOrNull(start) == snapshot.index) snapshot.positionMs else 0L
+        }
+    }
+
+    private suspend fun restoreSavedQueue() {
+        run {
+            if (currentQueue.isNotEmpty()) return
+            queueStore.migrateLegacy(settingsDataStore)
+            val snapshot = loadSavedPlayback() ?: return
+            if (currentQueue.isNotEmpty()) return
+            val songs = repository.getSongsByIds(snapshot.songIds)
+            if (songs.isEmpty()) return
+
+            // `songs` is an in-order subsequence of the saved ids (vanished songs are dropped).
+            val plan = planRestoreStart(snapshot.songIds, songs.map { it.id }, snapshot.index, snapshot.positionMs)
+            val start = plan.startIndex
+            val savedPositionMs = plan.positionMs
 
             val loaded = loadQueue(songs, start, savedPositionMs, autoPlay = false, requireEmptyPlayer = true)
             if (loaded) {
@@ -224,6 +281,26 @@ class PlayerController @Inject constructor(
                 }
             }
         }
+    }
+
+    /**
+     * The saved queue joined with its playback state. The index and position are used only when the state was saved for
+     * this very queue revision; after an interrupted save they are dropped (playback restarts at the first track).
+     */
+    private suspend fun loadSavedPlayback(): PlaybackSnapshot? {
+        val queue = queueStore.load()
+        if (queue.songIds.isEmpty()) return null
+        val state = settingsDataStore.playbackState.first()
+        // New revisions continue from the saved one, so a later save always looks newer than what is on disk.
+        queueRevision = maxOf(queueRevision, queue.revision)
+        val matches = state.revision == queue.revision
+        return PlaybackSnapshot(
+            songIds = queue.songIds,
+            index = if (matches) state.index else 0,
+            positionMs = if (matches) state.positionMs else 0L,
+            shuffleEnabled = state.shuffleEnabled,
+            repeatMode = state.repeatMode,
+        )
     }
 
     private suspend fun loadQueue(
@@ -271,38 +348,42 @@ class PlayerController @Inject constructor(
         return true
     }
 
-    fun togglePlayPause() {
-        val player = controller ?: return
-        if (player.isPlaying) player.pause() else player.play()
+    fun togglePlayPause() = runWhenConnected { player ->
+        val state = player.playbackState
+        // Decide on the play intent, not on isPlaying: isPlaying is false while a track is still loading, so a
+        // second tap used to call play() again instead of pausing.
+        if (player.playWhenReady && state != Player.STATE_IDLE && state != Player.STATE_ENDED) {
+            player.pause()
+            return@runWhenConnected
+        }
+        // A player that stopped on an error (or after the queue was cleared) is IDLE and one that finished the
+        // queue is ENDED; play() alone does nothing in either state, so the button looked dead.
+        if (state == Player.STATE_IDLE) player.prepare()
+        else if (state == Player.STATE_ENDED) player.seekToDefaultPosition()
+        player.play()
     }
 
-    fun skipNext() {
-        controller?.let { if (it.hasNextMediaItem()) it.seekToNext() }
-    }
+    fun skipNext() = runWhenConnected { if (it.hasNextMediaItem()) it.seekToNext() }
 
-    fun skipPrevious() {
-        controller?.let { player ->
-            if (restartTrackOnPrevious && player.currentPosition > PREVIOUS_RESTART_THRESHOLD_MS) {
-                player.seekTo(0)
-            } else if (player.hasPreviousMediaItem()) {
-                // Not seekToPrevious(): Media3 would itself restart the track after 3 s, which would
-                // ignore the "restart on previous" setting when it is switched off.
-                player.seekToPreviousMediaItem()
-            } else if (restartTrackOnPrevious) {
-                player.seekTo(0)
-            }
+    fun skipPrevious() = runWhenConnected { player ->
+        if (restartTrackOnPrevious && player.currentPosition > PREVIOUS_RESTART_THRESHOLD_MS) {
+            player.seekTo(0)
+        } else if (player.hasPreviousMediaItem()) {
+            // Not seekToPrevious(): Media3 would itself restart the track after 3 s, which would
+            // ignore the "restart on previous" setting when it is switched off.
+            player.seekToPreviousMediaItem()
+        } else if (restartTrackOnPrevious) {
+            player.seekTo(0)
         }
     }
 
-    fun toggleShuffle() {
-        val player = controller ?: return
+    fun toggleShuffle() = runWhenConnected { player ->
         player.shuffleModeEnabled = !player.shuffleModeEnabled
         syncStateFromPlayer(player)
     }
 
     /** Cycles off -> all -> one -> off. */
-    fun cycleRepeatMode() {
-        val player = controller ?: return
+    fun cycleRepeatMode() = runWhenConnected { player ->
         player.repeatMode = when (player.repeatMode) {
             Player.REPEAT_MODE_OFF -> Player.REPEAT_MODE_ALL
             Player.REPEAT_MODE_ALL -> Player.REPEAT_MODE_ONE
@@ -313,10 +394,16 @@ class PlayerController @Inject constructor(
 
     // --- Playback speed and sleep timer ---------------------------------------
 
+    // Setting a value (not toggling): every queued command applies the newest request, so a speed chosen earlier
+    // can never land after a later one while the connection is being rebuilt.
+    @Volatile private var requestedSpeed = 1f
+
     fun setPlaybackSpeed(speed: Float) {
-        val player = controller ?: return
-        player.setPlaybackSpeed(speed)
-        syncStateFromPlayer(player)
+        requestedSpeed = speed
+        runWhenConnected { player ->
+            player.setPlaybackSpeed(requestedSpeed)
+            syncStateFromPlayer(player)
+        }
     }
 
     /** Pauses playback after [minutes]. Replaces any timer already running. */
@@ -360,6 +447,7 @@ class PlayerController @Inject constructor(
         val player = controller ?: return
         if (index !in currentQueue.indices) return
         player.seekToDefaultPosition(index)
+        if (player.playbackState == Player.STATE_IDLE) player.prepare()
         player.play()
     }
 
@@ -380,14 +468,44 @@ class PlayerController @Inject constructor(
         syncStateFromPlayer(player)
     }
 
+    /**
+     * Adds all of [songs], keeping their order, right after the current track ([playNext]) or at the end of the
+     * queue, in ONE player call instead of one call, state copy and snapshot write per song. The resulting queue
+     * is the same as repeated [enqueue] calls. With nothing queued the songs simply start playing, in order.
+     */
+    suspend fun enqueueAll(songs: List<Song>, playNext: Boolean) {
+        if (songs.isEmpty()) return
+        val player = controller
+        if (player == null || currentQueue.isEmpty()) {
+            playQueue(songs, 0)
+            return
+        }
+        val resolved = withContext(Dispatchers.Default) {
+            songs.mapNotNull { song ->
+                repository.resolvePlayableUri(song)?.let { uri -> song to MediaItemFactory.from(song, uri) }
+            }
+        }
+        if (resolved.isEmpty()) return
+        // The queue may have been cleared while the URIs were being resolved.
+        if (currentQueue.isEmpty()) {
+            playQueue(resolved.map { it.first }, 0)
+            return
+        }
+        val index = if (playNext) (player.currentMediaItemIndex + 1).coerceIn(0, currentQueue.size) else currentQueue.size
+        currentQueue = currentQueue.toMutableList().also { it.addAll(index, resolved.map { pair -> pair.first }) }
+        player.addMediaItems(index, resolved.map { it.second })
+        syncStateFromPlayer(player)
+    }
+
     fun clearQueue() {
         val player = controller ?: return
         currentQueue = emptyList()
         player.stop()
         player.clearMediaItems()
         syncStateFromPlayer(player)
-        // persistSnapshot() ignores empty queues, so overwrite the saved one explicitly.
-        scope.launch(Dispatchers.IO) { settingsDataStore.savePlaybackSnapshot(PlaybackSnapshot()) }
+        // An empty queue is saved explicitly (through the same ordered worker, so no older save can land after it).
+        revisionAssignedTo = currentQueue
+        persistRequests.trySend(PersistRequest(emptyList(), ++queueRevision, 0, 0L, false, Player.REPEAT_MODE_OFF))
     }
 
     fun moveQueueItem(from: Int, to: Int) {
@@ -426,23 +544,81 @@ class PlayerController @Inject constructor(
     }
 
     fun seekTo(positionMs: Long) {
-        controller?.seekTo(positionMs)
+        runWhenConnected { it.seekTo(positionMs) }
         // Reflect the seek immediately rather than waiting for the next
         // ticker tick, so a dragged slider doesn't visibly snap back first.
         _uiState.value = _uiState.value.copy(positionMs = positionMs)
     }
 
     private suspend fun ensureController(): MediaController = connectMutex.withLock {
-        controller?.let { return@withLock it }
+        // A controller whose service went away is dead: commands to it are silently dropped, so it is not reused.
+        controller?.takeIf { it.isConnected }?.let { return@withLock it }
 
         val sessionToken = SessionToken(context, ComponentName(context, PlaybackService::class.java))
         val newController = MediaController.Builder(context, sessionToken)
+            .setListener(object : MediaController.Listener {
+                override fun onDisconnected(disconnected: MediaController) {
+                    // The playback service ended (not just the UI). Forget the controller, and the queue the
+                    // dead player held, so the next command reconnects and rebuilds the saved queue (paused)
+                    // before it runs, instead of being dropped.
+                    if (controller === disconnected) {
+                        controller = null
+                        currentQueue = emptyList()
+                        needsRestore = true
+                        // The dead player is not playing; show that, so the user's next tap means "play".
+                        _uiState.value = _uiState.value.copy(isPlaying = false, playWhenReady = false, isBuffering = false)
+                    }
+                    disconnected.release()
+                }
+            })
             .buildAsync()
             .await()
         newController.addListener(playerListener)
         newController.volume = volumeForGain(0f)
         controller = newController
+        everConnected = true
         newController
+    }
+
+    // --- Reconnection ---------------------------------------------------------
+
+    private var everConnected = false
+    private var needsRestore = false
+
+    private val commands = CommandCoordinator<MediaController>(
+        scope = scope,
+        live = { controller?.takeIf { it.isConnected } },
+        hasEverConnected = { everConnected },
+        reconnect = { reconnect() },
+    )
+
+    /**
+     * Runs a transport command on the live controller. If the service connection was lost, the command waits for a
+     * bounded reconnect (and the paused restore of the saved queue) instead of being dropped; see [CommandCoordinator].
+     */
+    private fun runWhenConnected(command: (MediaController) -> Unit) = commands.run(command)
+
+    /** At most [RECONNECT_ATTEMPTS] tries with growing pauses, so a service that cannot start never loops forever. */
+    private suspend fun reconnect(): MediaController? {
+        repeat(RECONNECT_ATTEMPTS) { attempt ->
+            try {
+                val player = ensureController()
+                if (needsRestore) {
+                    needsRestore = false
+                    restoreLastSession().join()
+                }
+                // The service can drop again while the queue is being restored; that attempt then counts as failed
+                // (onDisconnected has already marked the restore as needed again) instead of the command going
+                // to a dead controller.
+                if (player.isConnected) return player
+                delay(RECONNECT_BASE_DELAY_MS shl attempt)
+            } catch (e: kotlinx.coroutines.CancellationException) {
+                throw e
+            } catch (e: Exception) {
+                delay(RECONNECT_BASE_DELAY_MS shl attempt)
+            }
+        }
+        return null
     }
 
     private fun syncStateFromPlayer(player: Player) {
@@ -451,6 +627,7 @@ class PlayerController @Inject constructor(
         _uiState.value = _uiState.value.copy(
             currentSong = song,
             isPlaying = player.isPlaying,
+            playWhenReady = player.playWhenReady,
             isBuffering = player.playbackState == Player.STATE_BUFFERING,
             durationMs = player.duration.coerceAtLeast(0L),
             positionMs = player.currentPosition.coerceAtLeast(0L),
@@ -467,26 +644,33 @@ class PlayerController @Inject constructor(
     /** Saves the queue and position so playback can be restored after the process dies. */
     private fun persistSnapshot() {
         val player = controller ?: return
-        // An empty queue means nothing has been loaded yet (e.g. a freshly
-        // started service); never overwrite a good snapshot with that.
-        if (currentQueue.isEmpty()) return
-        val snapshot = PlaybackSnapshot(
-            songIds = currentQueue.map { it.id },
-            index = player.currentMediaItemIndex.coerceAtLeast(0),
-            positionMs = player.currentPosition.coerceAtLeast(0L),
-            shuffleEnabled = player.shuffleModeEnabled,
-            repeatMode = player.repeatMode,
-        )
-        scope.launch(Dispatchers.IO) { settingsDataStore.savePlaybackSnapshot(snapshot) }
+        requestPersist(player)
     }
 
-    /** The periodic checkpoint: only the index and position changed since the last full [persistSnapshot]. */
-    private fun persistPosition(player: Player) {
-        if (currentQueue.isEmpty()) return
-        val index = player.currentMediaItemIndex.coerceAtLeast(0)
-        val positionMs = player.currentPosition.coerceAtLeast(0L)
-        scope.launch(Dispatchers.IO) { settingsDataStore.savePlaybackPosition(index, positionMs) }
+    private fun requestPersist(player: Player) {
+        val queue = currentQueue
+        // An empty queue means nothing has been loaded yet (e.g. a freshly
+        // started service); never overwrite a good snapshot with that.
+        if (queue.isEmpty()) return
+        if (queue !== revisionAssignedTo) {
+            revisionAssignedTo = queue
+            queueRevision++
+        }
+        persistRequests.trySend(
+            PersistRequest(
+                // The queue list is replaced on every edit, so a different reference means different ids.
+                queue = queue.takeIf { it !== lastQueueWritten },
+                revision = queueRevision,
+                index = player.currentMediaItemIndex.coerceAtLeast(0),
+                positionMs = player.currentPosition.coerceAtLeast(0L),
+                shuffleEnabled = player.shuffleModeEnabled,
+                repeatMode = player.repeatMode,
+            ),
+        )
     }
+
+    /** The periodic checkpoint: the same ordered save, which skips the song ids unless the queue changed. */
+    private fun persistPosition(player: Player) = requestPersist(player)
 
     /**
      * Publishes the playback position twice a second, but only while something is actually playing: it
@@ -530,6 +714,8 @@ class PlayerController @Inject constructor(
 
     private companion object {
         const val PREVIOUS_RESTART_THRESHOLD_MS = 3_000L
+        private const val RECONNECT_ATTEMPTS = 3
+        private const val RECONNECT_BASE_DELAY_MS = 500L
         const val DUPLICATE_PLAY_WINDOW_MS = 2_000L
         fun volumeForGain(db: Float): Float = Math.pow(10.0, db.coerceIn(-36f, 0f).toDouble() / 20.0).toFloat()
     }
