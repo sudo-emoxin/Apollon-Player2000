@@ -1,0 +1,15 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <!--
+      Android 12+ draws a system splash (the app icon on a coloured background) before the first frame. Here it is
+      black with no icon, so it flows straight into the in-app loading screen (black, logo fading in) without a second,
+      differently-placed logo appearing first. Everything else matches Theme.Auralis.Starting in values/.
+    -->
+    <style name="Theme.Auralis.Starting">
+        <item name="android:windowBackground">@color/loading_background</item>
+        <item name="android:statusBarColor">@color/loading_background</item>
+        <item name="android:navigationBarColor">@color/loading_background</item>
+        <item name="android:windowSplashScreenBackground">@color/loading_background</item>
+        <item name="android:windowSplashScreenAnimatedIcon">@android:color/transparent</item>
+    </style>
+</resources>
